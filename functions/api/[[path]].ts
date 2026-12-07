@@ -38,6 +38,7 @@ import {
   toggleWishlistInSupabase,
   fetchProductsByIdsFromSupabase,
   createReminderInSupabase,
+  upsertStaffAccountInSupabase,
 } from '../../src/server/supabaseStore.js';
 import {
   extractBearerToken,
@@ -73,12 +74,53 @@ function jsonResponse(data: any, status = 200, headers: Record<string, string> =
   });
 }
 
+function stripInternalSettings(settings: Record<string, any>) {
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(settings || {})) {
+    if (!k.startsWith('_')) clean[k] = v;
+  }
+  return clean;
+}
+
 function stripSensitiveSettings(settings: Record<string, any>) {
-  const clean = { ...settings };
+  const clean = stripInternalSettings(settings);
   delete clean.jazzcash_password;
   delete clean.jazzcash_integrity_salt;
   delete clean.easypaisa_hash_key;
   return clean;
+}
+
+async function getEdgeSyncState(env?: any): Promise<{ version: number; updatedAt: string; domains: Record<string, number> }> {
+  if (isSupabaseConfigured(env)) {
+    const sbSettings = await fetchSettingsFromSupabase(env);
+    if (sbSettings && sbSettings._sync_state) {
+      try {
+        const parsed = typeof sbSettings._sync_state === 'string'
+          ? JSON.parse(sbSettings._sync_state)
+          : sbSettings._sync_state;
+        return {
+          version: Number(parsed?.version) || 1,
+          updatedAt: parsed?.updatedAt || new Date().toISOString(),
+          domains: parsed?.domains && typeof parsed.domains === 'object' ? parsed.domains : {},
+        };
+      } catch {}
+    }
+  }
+  return { version: 1, updatedAt: new Date().toISOString(), domains: {} };
+}
+
+async function bumpEdgeSyncState(domains: string[], env?: any) {
+  if (!isSupabaseConfigured(env)) return;
+  try {
+    const prev = await getEdgeSyncState(env);
+    const nextVersion = (Number(prev.version) || 1) + 1;
+    const nowIso = new Date().toISOString();
+    const nextDomains = { ...(prev.domains || {}) };
+    for (const d of domains) nextDomains[d] = nextVersion;
+    await updateSettingsInSupabase({
+      _sync_state: JSON.stringify({ version: nextVersion, updatedAt: nowIso, domains: nextDomains }),
+    }, env);
+  } catch {}
 }
 
 // Initial Default Fallback Data (used when database is initializing or before first sync)
@@ -188,8 +230,8 @@ const DEFAULT_PRODUCTS = [
 ];
 
 const DEFAULT_STAFF = [
-  { id: 'usr_admin_uatal', email: 'uatal.pk@gmail.com', full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' },
-  { id: 'usr_emp_ali', email: 'ali@atal.com', full_name: 'Ali (Store Manager)', phone: '03719150297', role: 'employee' },
+  { id: 'usr_admin_uatal', email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' },
+  { id: 'usr_emp_ali', email: 'ali@atal.pak', full_name: 'Ali (Staff)', phone: '03719150297', role: 'staff' },
 ];
 
 const DB_NOT_CONFIGURED_ERROR =
@@ -214,10 +256,10 @@ async function getAuthenticatedUserEdge(request: Request, env?: any) {
   }
 
   if (verified.userId === 'usr_admin_uatal') {
-    return { id: 'usr_admin_uatal', email: 'uatal.pk@gmail.com', full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' };
+    return { id: 'usr_admin_uatal', email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' };
   }
   if (verified.userId === 'usr_emp_ali') {
-    return { id: 'usr_emp_ali', email: 'ali@atal.com', full_name: 'Ali (Store Manager)', phone: '03719150297', role: 'employee' };
+    return { id: 'usr_emp_ali', email: 'ali@atal.pak', full_name: 'Ali (Staff)', phone: '03719150297', role: 'staff' };
   }
   return { id: verified.userId, email: '', full_name: 'Customer', phone: '', role: verified.role };
 }
@@ -241,6 +283,11 @@ export const onRequest = async (context: { request: Request; params: { path?: st
   const publicCacheHeaders = {
     'Cache-Control': isFreshRequest ? 'no-store' : 'public, max-age=30, stale-while-revalidate=120',
   };
+
+  if (endpoint === 'sync-version' && request.method === 'GET') {
+    const state = await getEdgeSyncState(env);
+    return jsonResponse({ version: state.version, updatedAt: state.updatedAt }, 200, { 'Cache-Control': 'no-store' }, request);
+  }
 
   // 1. /api/config & /api/settings
   if ((endpoint === 'config' || endpoint === 'settings') && request.method === 'GET') {
@@ -461,6 +508,7 @@ export const onRequest = async (context: { request: Request; params: { path?: st
 
       const sbRes = await createOrderInSupabase(body, env);
       if (sbRes.success) {
+        await bumpEdgeSyncState(['orders', 'products', 'notifications', 'coupons'], env);
         return jsonResponse({ success: true, orderId: sbRes.order.id, order: sbRes.order }, 200, {}, request);
       }
       return jsonResponse({ error: sbRes.error || 'Failed to place order in database' }, 400, {}, request);
@@ -587,13 +635,101 @@ export const onRequest = async (context: { request: Request; params: { path?: st
   if (endpoint.startsWith('admin/')) {
     const staffUser = await verifyAdminRequestAsync(request, env);
     if (!staffUser) {
-      return jsonResponse({ error: 'Unauthorized: Staff or Administrator access required' }, 403, {}, request);
+      return jsonResponse({ error: 'Unauthorized: Staff or Administrator access required' }, 403, { 'Cache-Control': 'no-store' }, request);
+    }
+
+    const noStoreHeaders = { 'Cache-Control': 'no-store' };
+
+    if (endpoint === 'admin/sync-state' && request.method === 'GET') {
+      const [syncState, notifs] = await Promise.all([
+        getEdgeSyncState(env),
+        isSupabaseConfigured(env) ? fetchNotificationsFromSupabase(env) : Promise.resolve([]),
+      ]);
+      const unreadCount = Array.isArray(notifs) ? notifs.filter((n: any) => !n.is_read).length : 0;
+      return jsonResponse({ ...syncState, unreadCount }, 200, noStoreHeaders, request);
+    }
+
+    if (endpoint === 'admin/bootstrap' && request.method === 'GET') {
+      const configured = isSupabaseConfigured(env);
+      const [
+        dbStatus,
+        ordersRes,
+        productsRes,
+        categoriesRes,
+        bannersRes,
+        sectionsRes,
+        launchSoonRes,
+        couponsRes,
+        settingsRes,
+        staffRes,
+        notifsRes,
+        syncState,
+      ] = await Promise.all([
+        getSupabaseDiagnostics(env),
+        configured ? fetchOrdersFromSupabase(env) : Promise.resolve([]),
+        configured ? fetchProductsFromSupabase(env) : Promise.resolve(DEFAULT_PRODUCTS),
+        configured ? fetchCategoriesFromSupabase(env) : Promise.resolve(DEFAULT_CATEGORIES),
+        configured ? fetchBannersFromSupabase(env) : Promise.resolve(DEFAULT_BANNERS),
+        configured ? fetchSectionsFromSupabase(env) : Promise.resolve(DEFAULT_HOMEPAGE_SECTIONS),
+        configured ? fetchLaunchSoonFromSupabase(env) : Promise.resolve([]),
+        configured ? fetchCouponsFromSupabase(env) : Promise.resolve([]),
+        configured ? fetchSettingsFromSupabase(env) : Promise.resolve(DEFAULT_SETTINGS),
+        configured ? fetchStaffFromSupabase(env) : Promise.resolve(DEFAULT_STAFF),
+        configured ? fetchNotificationsFromSupabase(env) : Promise.resolve([]),
+        getEdgeSyncState(env),
+      ]);
+
+      const ordersList = ordersRes || [];
+      const productsList = productsRes || DEFAULT_PRODUCTS;
+      const todayDateStr = new Date().toISOString().slice(0, 10);
+      let totalSales = 0;
+      let todaySales = 0;
+      for (const o of ordersList) {
+        if (o.order_status !== 'Cancelled') {
+          const amt = Number(o.total_amount || 0);
+          totalSales += amt;
+          const orderDate = (o.created_at || '').slice(0, 10);
+          if (orderDate === todayDateStr || !o.created_at) todaySales += amt;
+        }
+      }
+      const metrics = {
+        totalOrders: ordersList.length,
+        todayOrders: ordersList.filter((o: any) => (o.created_at || '').slice(0, 10) === todayDateStr).length,
+        pendingOrders: ordersList.filter((o: any) => o.order_status === 'Pending').length,
+        processingOrders: ordersList.filter((o: any) => o.order_status === 'Processing' || o.order_status === 'Confirmed').length,
+        shippedOrders: ordersList.filter((o: any) => o.order_status === 'Shipped' || o.order_status === 'Ready to Ship').length,
+        deliveredOrders: ordersList.filter((o: any) => o.order_status === 'Delivered').length,
+        cancelledOrders: ordersList.filter((o: any) => o.order_status === 'Cancelled').length,
+        totalSales,
+        todaySales,
+        lowStockProducts: productsList.filter((p: any) => (p.available_stock || 0) <= (p.low_stock_threshold || 5)),
+        recentOrders: ordersList.slice(0, 8),
+      };
+      const notifications = notifsRes || [];
+      const unreadCount = notifications.filter((n: any) => !n.is_read).length;
+
+      return jsonResponse({
+        metrics,
+        orders: ordersList,
+        products: productsList,
+        categories: categoriesRes || DEFAULT_CATEGORIES,
+        banners: bannersRes || DEFAULT_BANNERS,
+        sections: (sectionsRes && sectionsRes.length > 0) ? sectionsRes : DEFAULT_HOMEPAGE_SECTIONS,
+        launchSoon: launchSoonRes || [],
+        coupons: couponsRes || [],
+        settings: stripInternalSettings(settingsRes || DEFAULT_SETTINGS),
+        staff: (staffRes && staffRes.length > 0) ? staffRes : DEFAULT_STAFF,
+        notifications,
+        unreadCount,
+        dbStatus,
+        syncState,
+      }, 200, noStoreHeaders, request);
     }
 
     // Diagnostic Status Endpoint
     if (endpoint === 'admin/db-status' && request.method === 'GET') {
       const diag = await getSupabaseDiagnostics(env);
-      return jsonResponse(diag);
+      return jsonResponse(diag, 200, noStoreHeaders, request);
     }
 
     // Notifications Endpoints
@@ -611,52 +747,56 @@ export const onRequest = async (context: { request: Request; params: { path?: st
     if (endpoint === 'admin/notifications/read-all' && request.method === 'PUT') {
       if (isSupabaseConfigured(env)) {
         await markAllNotificationsReadInSupabase(env);
+        await bumpEdgeSyncState(['notifications'], env);
       }
-      return jsonResponse({ success: true });
+      return jsonResponse({ success: true }, 200, noStoreHeaders, request);
     }
 
     if (endpoint.startsWith('admin/notifications/') && request.method === 'PUT') {
       const notifId = endpoint.replace('admin/notifications/', '').replace('/read', '');
       if (isSupabaseConfigured(env)) {
         await markNotificationReadInSupabase(notifId, env);
+        await bumpEdgeSyncState(['notifications'], env);
       }
-      return jsonResponse({ success: true });
+      return jsonResponse({ success: true }, 200, noStoreHeaders, request);
     }
 
     if (endpoint.startsWith('admin/notifications/') && request.method === 'DELETE') {
       const notifId = endpoint.replace('admin/notifications/', '');
       if (isSupabaseConfigured(env)) {
         await deleteNotificationInSupabase(notifId, env);
+        await bumpEdgeSyncState(['notifications'], env);
       }
-      return jsonResponse({ success: true });
+      return jsonResponse({ success: true }, 200, noStoreHeaders, request);
     }
 
     if (endpoint === 'admin/supabase-schema' && request.method === 'GET') {
       const schemaRes = await generateLiveDatabaseSchema(env);
       if (schemaRes.success) {
-        return jsonResponse(schemaRes);
+        return jsonResponse(schemaRes, 200, noStoreHeaders, request);
       }
-      return jsonResponse({ error: schemaRes.error || 'Failed to generate schema from connected database' }, 500);
+      return jsonResponse({ error: schemaRes.error || 'Failed to generate schema from connected database' }, 500, noStoreHeaders, request);
     }
 
     if (endpoint === 'admin/supabase-sync-all' && request.method === 'POST') {
       if (!isSupabaseConfigured(env)) {
-        return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+        return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
       }
       try {
-        await updateSettingsInSupabase(DEFAULT_SETTINGS, env);
+        await updateSettingsInSupabase(stripInternalSettings(DEFAULT_SETTINGS), env);
         for (const cat of DEFAULT_CATEGORIES) {
           await saveCategoryInSupabase(cat, env);
         }
         for (const p of DEFAULT_PRODUCTS) {
           await saveProductInSupabase(p, env);
         }
+        await bumpEdgeSyncState(['settings', 'categories', 'products', 'homepage'], env);
         return jsonResponse({
           success: true,
           message: 'Initial data synced into Supabase database successfully!',
-        });
+        }, 200, noStoreHeaders, request);
       } catch (err: any) {
-        return jsonResponse({ error: err?.message || 'Sync failed' }, 500);
+        return jsonResponse({ error: err?.message || 'Sync failed' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -714,12 +854,15 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       }
       if (request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveProductInSupabase(body, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to save product to database' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['products', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to save product to database' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -729,40 +872,49 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       // Duplicate
       if (sub.endsWith('/duplicate') && request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const origId = sub.replace('/duplicate', '');
         const allProds = await fetchProductsFromSupabase(env);
         const orig = allProds?.find((p: any) => p.id === origId);
-        if (!orig) return jsonResponse({ error: 'Original product not found' }, 404);
+        if (!orig) return jsonResponse({ error: 'Original product not found' }, 404, noStoreHeaders, request);
 
         const id = `prod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const slug = `${orig.slug}-copy-${Date.now().toString().slice(-4)}`;
         const copy = { ...orig, id, slug, name: `${orig.name} (Copy)` };
 
         const sbRes = await saveProductInSupabase(copy, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to duplicate product in database' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['products', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to duplicate product in database' }, 500, noStoreHeaders, request);
       }
 
       const prodId = sub;
       if (request.method === 'PUT') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveProductInSupabase({ ...body, id: prodId }, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to update product in database' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['products', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to update product in database' }, 500, noStoreHeaders, request);
       }
 
       if (request.method === 'DELETE') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const sbRes = await deleteProductInSupabase(prodId, env);
-        if (sbRes.success) return jsonResponse({ success: true });
-        return jsonResponse({ error: sbRes.error || 'Failed to delete product from database' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['products', 'homepage'], env);
+          return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to delete product from database' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -771,18 +923,21 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const cats = await fetchCategoriesFromSupabase(env);
-          if (cats) return jsonResponse(cats);
+          if (cats) return jsonResponse(cats, 200, noStoreHeaders, request);
         }
-        return jsonResponse(DEFAULT_CATEGORIES);
+        return jsonResponse(DEFAULT_CATEGORIES, 200, noStoreHeaders, request);
       }
       if (request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveCategoryInSupabase(body, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to save category to database' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['categories', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to save category to database' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -790,20 +945,26 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       const catId = endpoint.replace('admin/categories/', '');
       if (request.method === 'PUT') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveCategoryInSupabase({ ...body, id: catId }, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to update category in database' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['categories', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to update category in database' }, 500, noStoreHeaders, request);
       }
       if (request.method === 'DELETE') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const sbRes = await deleteCategoryInSupabase(catId, env);
-        if (sbRes.success) return jsonResponse({ success: true });
-        return jsonResponse({ error: sbRes.error || 'Failed to delete category from database' }, 400);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['categories', 'homepage'], env);
+          return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to delete category from database' }, 400, noStoreHeaders, request);
       }
     }
 
@@ -811,20 +972,23 @@ export const onRequest = async (context: { request: Request; params: { path?: st
     if (endpoint === 'admin/orders' && request.method === 'GET') {
       if (isSupabaseConfigured(env)) {
         const orders = await fetchOrdersFromSupabase(env);
-        if (orders) return jsonResponse(orders);
+        if (orders) return jsonResponse(orders, 200, noStoreHeaders, request);
       }
-      return jsonResponse([]);
+      return jsonResponse([], 200, noStoreHeaders, request);
     }
 
     if (endpoint.startsWith('admin/orders/') && request.method === 'PUT') {
       const orderId = endpoint.replace('admin/orders/', '');
       const body = await request.json().catch(() => ({}));
       if (!isSupabaseConfigured(env)) {
-        return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+        return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
       }
       const sbRes = await updateOrderStatusInSupabase(orderId, body, env);
-      if (sbRes.success) return jsonResponse({ success: true });
-      return jsonResponse({ error: sbRes.error || 'Failed to update order status in database' }, 500);
+      if (sbRes.success) {
+        await bumpEdgeSyncState(['orders'], env);
+        return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+      }
+      return jsonResponse({ error: sbRes.error || 'Failed to update order status in database' }, 500, noStoreHeaders, request);
     }
 
     // E. Banners
@@ -832,18 +996,21 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const banners = await fetchBannersFromSupabase(env);
-          if (banners) return jsonResponse(banners);
+          if (banners) return jsonResponse(banners, 200, noStoreHeaders, request);
         }
-        return jsonResponse(DEFAULT_BANNERS);
+        return jsonResponse(DEFAULT_BANNERS, 200, noStoreHeaders, request);
       }
       if (request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveBannerInSupabase(body, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to save banner' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['banners', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to save banner' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -851,20 +1018,26 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       const banId = endpoint.replace('admin/banners/', '');
       if (request.method === 'PUT') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveBannerInSupabase({ ...body, id: banId }, env);
-        if (sbRes.success) return jsonResponse({ success: true });
-        return jsonResponse({ error: sbRes.error || 'Failed to update banner' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['banners', 'homepage'], env);
+          return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to update banner' }, 500, noStoreHeaders, request);
       }
       if (request.method === 'DELETE') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const sbRes = await deleteBannerInSupabase(banId, env);
-        if (sbRes.success) return jsonResponse({ success: true });
-        return jsonResponse({ error: sbRes.error || 'Failed to delete banner' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['banners', 'homepage'], env);
+          return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to delete banner' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -873,21 +1046,24 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const sections = await fetchSectionsFromSupabase(env);
-          if (sections && sections.length > 0) return jsonResponse(sections);
+          if (sections && sections.length > 0) return jsonResponse(sections, 200, noStoreHeaders, request);
         }
-        return jsonResponse(DEFAULT_HOMEPAGE_SECTIONS);
+        return jsonResponse(DEFAULT_HOMEPAGE_SECTIONS, 200, noStoreHeaders, request);
       }
       if (request.method === 'PUT') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const { sections } = await request.json().catch(() => ({}));
         if (!Array.isArray(sections)) {
-          return jsonResponse({ error: 'Sections array required' }, 400);
+          return jsonResponse({ error: 'Sections array required' }, 400, noStoreHeaders, request);
         }
         const sbRes = await saveSectionsInSupabase(sections, env);
-        if (sbRes.success) return jsonResponse({ success: true, message: 'Homepage sections updated permanently.' });
-        return jsonResponse({ error: sbRes.error || 'Failed to update sections' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['homepage'], env);
+          return jsonResponse({ success: true, message: 'Homepage sections updated permanently.' }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to update sections' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -896,18 +1072,21 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const items = await fetchLaunchSoonFromSupabase(env);
-          if (items) return jsonResponse(items);
+          if (items) return jsonResponse(items, 200, noStoreHeaders, request);
         }
-        return jsonResponse([]);
+        return jsonResponse([], 200, noStoreHeaders, request);
       }
       if (request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveLaunchSoonInSupabase(body, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to save upcoming drop' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['launch_soon', 'homepage'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to save upcoming drop' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -915,20 +1094,26 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       const lsId = endpoint.replace('admin/launch-soon/', '');
       if (request.method === 'PUT') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveLaunchSoonInSupabase({ ...body, id: lsId }, env);
-        if (sbRes.success) return jsonResponse({ success: true });
-        return jsonResponse({ error: sbRes.error || 'Failed to update launch soon item' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['launch_soon', 'homepage'], env);
+          return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to update launch soon item' }, 500, noStoreHeaders, request);
       }
       if (request.method === 'DELETE') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const sbRes = await deleteLaunchSoonInSupabase(lsId, env);
-        if (sbRes.success) return jsonResponse({ success: true });
-        return jsonResponse({ error: sbRes.error || 'Failed to delete launch soon item' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['launch_soon', 'homepage'], env);
+          return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to delete launch soon item' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -937,29 +1122,35 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const cps = await fetchCouponsFromSupabase(env);
-          if (cps) return jsonResponse(cps);
+          if (cps) return jsonResponse(cps, 200, noStoreHeaders, request);
         }
-        return jsonResponse([{ id: 'cp_welcome', code: 'ATAL10', discount_type: 'percentage', discount_value: 10, min_order_amount: 2000, usage_count: 0, is_active: 1 }]);
+        return jsonResponse([{ id: 'cp_welcome', code: 'ATAL10', discount_type: 'percentage', discount_value: 10, min_order_amount: 2000, usage_count: 0, is_active: 1 }], 200, noStoreHeaders, request);
       }
       if (request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const body = await request.json().catch(() => ({}));
         const sbRes = await saveCouponInSupabase(body, env);
-        if (sbRes.success) return jsonResponse(sbRes);
-        return jsonResponse({ error: sbRes.error || 'Failed to save coupon' }, 500);
+        if (sbRes.success) {
+          await bumpEdgeSyncState(['coupons'], env);
+          return jsonResponse(sbRes, 200, noStoreHeaders, request);
+        }
+        return jsonResponse({ error: sbRes.error || 'Failed to save coupon' }, 500, noStoreHeaders, request);
       }
     }
 
     if (endpoint.startsWith('admin/coupons/') && request.method === 'DELETE') {
       const cpId = endpoint.replace('admin/coupons/', '');
       if (!isSupabaseConfigured(env)) {
-        return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503);
+        return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
       }
       const sbRes = await deleteCouponInSupabase(cpId, env);
-      if (sbRes.success) return jsonResponse({ success: true });
-      return jsonResponse({ error: sbRes.error || 'Failed to delete coupon' }, 500);
+      if (sbRes.success) {
+        await bumpEdgeSyncState(['coupons'], env);
+        return jsonResponse({ success: true }, 200, noStoreHeaders, request);
+      }
+      return jsonResponse({ error: sbRes.error || 'Failed to delete coupon' }, 500, noStoreHeaders, request);
     }
 
     // I. Settings
@@ -967,23 +1158,25 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const sbSettings = await fetchSettingsFromSupabase(env);
-          if (sbSettings) return jsonResponse(sbSettings, 200, {}, request);
+          if (sbSettings) return jsonResponse(stripInternalSettings(sbSettings), 200, noStoreHeaders, request);
         }
-        return jsonResponse(DEFAULT_SETTINGS, 200, {}, request);
+        return jsonResponse(stripInternalSettings(DEFAULT_SETTINGS), 200, noStoreHeaders, request);
       }
       if (request.method === 'PUT') {
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
-          return jsonResponse({ error: 'Invalid JSON payload: Object required' }, 400, {}, request);
+          return jsonResponse({ error: 'Invalid JSON payload: Object required' }, 400, noStoreHeaders, request);
         }
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, {}, request);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
-        const sbRes = await updateSettingsInSupabase(body, env);
+        const cleanBody = stripInternalSettings(body);
+        const sbRes = await updateSettingsInSupabase(cleanBody, env);
         if (sbRes.success) {
-          return jsonResponse({ success: true, message: 'Settings saved permanently in Supabase database.' }, 200, {}, request);
+          await bumpEdgeSyncState(['settings'], env);
+          return jsonResponse({ success: true, message: 'Settings saved permanently in Supabase database.' }, 200, noStoreHeaders, request);
         }
-        return jsonResponse({ error: sbRes.error || 'Failed to save settings to database' }, 500, {}, request);
+        return jsonResponse({ error: sbRes.error || 'Failed to save settings to database' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -991,19 +1184,19 @@ export const onRequest = async (context: { request: Request; params: { path?: st
     if (endpoint === 'admin/staff' && request.method === 'GET') {
       if (isSupabaseConfigured(env)) {
         const staff = await fetchStaffFromSupabase(env);
-        if (staff && staff.length > 0) return jsonResponse(staff, 200, {}, request);
+        if (staff && staff.length > 0) return jsonResponse(staff, 200, noStoreHeaders, request);
       }
-      return jsonResponse(DEFAULT_STAFF, 200, {}, request);
+      return jsonResponse(DEFAULT_STAFF, 200, noStoreHeaders, request);
     }
 
     if (endpoint === 'admin/staff/update-password' && request.method === 'POST') {
       try {
         const { user_id, new_password } = await request.json().catch(() => ({}));
         if (!user_id || !new_password || String(new_password).trim().length < 4) {
-          return jsonResponse({ error: 'Valid user ID and new password (min 4 characters) are required.' }, 400, {}, request);
+          return jsonResponse({ error: 'Valid user ID and new password (min 4 characters) are required.' }, 400, noStoreHeaders, request);
         }
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, {}, request);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
 
         // Web Crypto SHA-256 HMAC password hash
@@ -1021,18 +1214,19 @@ export const onRequest = async (context: { request: Request; params: { path?: st
 
         const sbRes = await updateStaffPasswordInSupabase(user_id, hashHex, env);
         if (sbRes.success) {
-          return jsonResponse({ success: true, message: 'Password successfully updated in Supabase database.' }, 200, {}, request);
+          await bumpEdgeSyncState(['staff'], env);
+          return jsonResponse({ success: true, message: 'Password successfully updated in Supabase database.' }, 200, noStoreHeaders, request);
         }
-        return jsonResponse({ error: sbRes.error || 'Failed to update staff password' }, 500, {}, request);
+        return jsonResponse({ error: sbRes.error || 'Failed to update staff password' }, 500, noStoreHeaders, request);
       } catch (err: any) {
-        return jsonResponse({ error: err?.message || 'Password update failed' }, 500, {}, request);
+        return jsonResponse({ error: err?.message || 'Password update failed' }, 500, noStoreHeaders, request);
       }
     }
 
     if (endpoint === 'admin/staff/reset-defaults' && request.method === 'POST') {
       try {
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, {}, request);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
         const encoder = new TextEncoder();
         const cryptoKey = await crypto.subtle.importKey(
@@ -1046,17 +1240,37 @@ export const onRequest = async (context: { request: Request; params: { path?: st
           const sig = await crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(pw));
           return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
         };
-        const [adminHash, empHash] = await Promise.all([hashPw('admin123'), hashPw('emp123')]);
+        const [adminHash, staffHash] = await Promise.all([hashPw('Umer@9157'), hashPw('Ali@297')]);
         const [r1, r2] = await Promise.all([
-          updateStaffPasswordInSupabase('usr_admin_uatal', adminHash, env),
-          updateStaffPasswordInSupabase('usr_emp_ali', empHash, env),
+          upsertStaffAccountInSupabase({
+            id: 'usr_admin_uatal',
+            email: 'uatal.pk@atal.pak',
+            password_hash: adminHash,
+            full_name: 'Umer (Administrator)',
+            phone: '03719150297',
+            role: 'admin',
+            legacyEmails: ['uatal.pk@gmail.com'],
+          }, env),
+          upsertStaffAccountInSupabase({
+            id: 'usr_emp_ali',
+            email: 'ali@atal.pak',
+            password_hash: staffHash,
+            full_name: 'Ali (Staff)',
+            phone: '03719150297',
+            role: 'staff',
+            legacyEmails: ['ali@atal.com'],
+          }, env),
         ]);
         if (!r1.success || !r2.success) {
-          return jsonResponse({ error: r1.error || r2.error || 'Failed to reset staff passwords' }, 500, {}, request);
+          return jsonResponse({ error: r1.error || r2.error || 'Failed to reset staff passwords' }, 500, noStoreHeaders, request);
         }
-        return jsonResponse({ success: true, message: 'All admin & employee passwords reset to defaults in Supabase.' }, 200, {}, request);
+        await bumpEdgeSyncState(['staff'], env);
+        return jsonResponse({
+          success: true,
+          message: 'Default passwords restored: Admin (uatal.pk@atal.pak -> Umer@9157) & Staff (ali@atal.pak -> Ali@297).'
+        }, 200, noStoreHeaders, request);
       } catch (err: any) {
-        return jsonResponse({ error: err?.message || 'Reset failed' }, 500, {}, request);
+        return jsonResponse({ error: err?.message || 'Reset failed' }, 500, noStoreHeaders, request);
       }
     }
 
@@ -1093,21 +1307,21 @@ export const onRequest = async (context: { request: Request; params: { path?: st
         version: '1.0.0',
         exported_at: new Date().toISOString(),
         store_name: 'ATAL STORE',
-        settings: Object.entries(currentSettings).map(([key, value]) => ({ key, value })),
+        settings: Object.entries(stripInternalSettings(currentSettings)).map(([key, value]) => ({ key, value })),
         categories: currentCategories,
         products: currentProducts,
         banners: currentBanners,
         homepage_sections: currentSections,
         launch_soon: currentLaunchSoon,
         coupons: currentCoupons,
-      }, 200, {}, request);
+      }, 200, noStoreHeaders, request);
     }
 
     if (endpoint === 'admin/backup/import' && request.method === 'POST') {
       try {
         const { backupData, dryRun = false } = await request.json().catch(() => ({}));
         if (!backupData || typeof backupData !== 'object' || !backupData.version) {
-          return jsonResponse({ error: 'Invalid backup file: Not a valid JSON document' }, 400, {}, request);
+          return jsonResponse({ error: 'Invalid backup file: Not a valid JSON document' }, 400, noStoreHeaders, request);
         }
         const preview = {
           categories: Array.isArray(backupData.categories) ? backupData.categories.length : 0,
@@ -1116,11 +1330,11 @@ export const onRequest = async (context: { request: Request; params: { path?: st
           settings: Array.isArray(backupData.settings) ? backupData.settings.length : 0,
         };
         if (dryRun) {
-          return jsonResponse({ success: true, dryRun: true, preview, message: 'Backup validation passed. Ready to restore.' }, 200, {}, request);
+          return jsonResponse({ success: true, dryRun: true, preview, message: 'Backup validation passed. Ready to restore.' }, 200, noStoreHeaders, request);
         }
 
         if (!isSupabaseConfigured(env)) {
-          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, {}, request);
+          return jsonResponse({ error: DB_NOT_CONFIGURED_ERROR }, 503, noStoreHeaders, request);
         }
 
         if (Array.isArray(backupData.categories)) {
@@ -1134,13 +1348,14 @@ export const onRequest = async (context: { request: Request; params: { path?: st
         }
         if (Array.isArray(backupData.settings)) {
           const setObj: Record<string, any> = {};
-          for (const s of backupData.settings) if (s.key) setObj[s.key] = s.value;
+          for (const s of backupData.settings) if (s.key && !String(s.key).startsWith('_')) setObj[s.key] = s.value;
           await updateSettingsInSupabase(setObj, env);
         }
 
-        return jsonResponse({ success: true, message: 'Backup imported into Supabase database successfully.', recordsRestored: preview }, 200, {}, request);
+        await bumpEdgeSyncState(['categories', 'products', 'banners', 'settings', 'homepage'], env);
+        return jsonResponse({ success: true, message: 'Backup imported into Supabase database successfully.', recordsRestored: preview }, 200, noStoreHeaders, request);
       } catch (err: any) {
-        return jsonResponse({ error: `Import failed: ${err?.message}` }, 400, {}, request);
+        return jsonResponse({ error: `Import failed: ${err?.message}` }, 400, noStoreHeaders, request);
       }
     }
 

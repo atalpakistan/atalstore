@@ -55,11 +55,19 @@ export const onRequestOptions = async ({ request }: { request: Request }) => {
   return new Response(null, { status: 204, headers: getCorsHeaders(request) });
 };
 
+const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/i;
+function isValidGmail(email: string): boolean {
+  return GMAIL_REGEX.test(String(email || '').trim());
+}
+function isStaffOrAdminRole(role?: string | null): boolean {
+  return role === 'admin' || role === 'staff' || role === 'employee';
+}
+
 export const onRequestPost = async (context: { request: Request; env?: any }) => {
   const { request, env } = context;
   try {
     const body: any = await request.json().catch(() => ({}));
-    const { email, password } = body || {};
+    const { email, password, portal } = body || {};
 
     if (!email || !password) {
       return jsonResponse({ error: 'Email and password required' }, 400, request);
@@ -68,39 +76,98 @@ export const onRequestPost = async (context: { request: Request; env?: any }) =>
     const cleanEmail = String(email).trim().toLowerCase();
     const rawPass = String(password).trim();
     const passHash = await computeHmacSha256(rawPass);
+    const requestedPortal = portal === 'admin' || portal === 'customer' ? portal : undefined;
+
+    if (requestedPortal === 'customer' && !isValidGmail(cleanEmail)) {
+      return jsonResponse({ error: 'Customer login requires a valid Gmail address (@gmail.com).' }, 400, request);
+    }
 
     // 1. If Supabase is configured, verify strictly against stored password_hash
     if (isSupabaseConfigured(env)) {
       const client = getSupabaseClient(env);
       if (client) {
-        const { data: dbUser, error } = await client
+        let { data: dbUser, error } = await client
           .from('customers')
           .select('id, email, password_hash, full_name, phone, role')
           .eq('email', cleanEmail)
           .maybeSingle();
 
-        if (dbUser && !error) {
-          if (constantTimeEqual(String(dbUser.password_hash || '').toLowerCase(), passHash.toLowerCase())) {
-            const user = {
-              id: dbUser.id,
-              email: dbUser.email,
-              full_name: dbUser.full_name,
-              phone: dbUser.phone || '03719150297',
-              role: dbUser.role || 'customer',
-            };
-            const token = await signAuthTokenAsync(user.id, user.role, env);
-            return jsonResponse({ user, token }, 200, request);
+        // Auto-migrate legacy Supabase email if signing in with new @atal.pak username
+        if (!dbUser && cleanEmail === 'uatal.pk@atal.pak') {
+          const legacyRes = await client
+            .from('customers')
+            .select('id, email, password_hash, full_name, phone, role')
+            .eq('email', 'uatal.pk@gmail.com')
+            .maybeSingle();
+          if (legacyRes.data) {
+            await client
+              .from('customers')
+              .update({ email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', role: 'admin', updated_at: new Date().toISOString() })
+              .eq('id', legacyRes.data.id);
+            dbUser = { ...legacyRes.data, email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', role: 'admin' };
+            error = null;
           }
-          return jsonResponse({ error: 'Invalid email or password' }, 401, request);
+        } else if (!dbUser && cleanEmail === 'ali@atal.pak') {
+          const legacyRes = await client
+            .from('customers')
+            .select('id, email, password_hash, full_name, phone, role')
+            .eq('email', 'ali@atal.com')
+            .maybeSingle();
+          if (legacyRes.data) {
+            await client
+              .from('customers')
+              .update({ email: 'ali@atal.pak', full_name: 'Ali (Staff)', role: 'staff', updated_at: new Date().toISOString() })
+              .eq('id', legacyRes.data.id);
+            dbUser = { ...legacyRes.data, email: 'ali@atal.pak', full_name: 'Ali (Staff)', role: 'staff' };
+            error = null;
+          }
+        }
+
+        if (dbUser && !error) {
+          if (!constantTimeEqual(String(dbUser.password_hash || '').toLowerCase(), passHash.toLowerCase())) {
+            return jsonResponse({ error: 'Invalid email or password' }, 401, request);
+          }
+
+          const userIsStaff = isStaffOrAdminRole(dbUser.role);
+          if (requestedPortal === 'customer' && userIsStaff) {
+            return jsonResponse({
+              error: 'Administrator and staff accounts must sign in through the Admin / Staff Portal at the bottom of the website.',
+            }, 403, request);
+          }
+          if (requestedPortal === 'admin' && !userIsStaff) {
+            return jsonResponse({
+              error: 'Unauthorized: Customer accounts cannot sign in to the Admin / Staff Portal.',
+            }, 403, request);
+          }
+          if (!requestedPortal && !userIsStaff && !isValidGmail(cleanEmail)) {
+            return jsonResponse({
+              error: 'Customer login requires a valid Gmail address (@gmail.com).',
+            }, 403, request);
+          }
+
+          const user = {
+            id: dbUser.id,
+            email: dbUser.email,
+            full_name: dbUser.full_name,
+            phone: dbUser.phone || '03719150297',
+            role: dbUser.role || 'customer',
+          };
+          const token = await signAuthTokenAsync(user.id, user.role, env);
+          return jsonResponse({ user, token }, 200, request);
         }
       }
     }
 
     // 2. Bootstrap default Staff / Admin account ONLY when not found in customers table
-    if (cleanEmail === 'uatal.pk@gmail.com' && rawPass === 'Umer@9157') {
+    if (cleanEmail === 'uatal.pk@atal.pak' && rawPass === 'Umer@9157') {
+      if (requestedPortal === 'customer') {
+        return jsonResponse({
+          error: 'Administrator and staff accounts must sign in through the Admin / Staff Portal at the bottom of the website.',
+        }, 403, request);
+      }
       const user = {
         id: 'usr_admin_uatal',
-        email: 'uatal.pk@gmail.com',
+        email: 'uatal.pk@atal.pak',
         full_name: 'Umer (Administrator)',
         phone: '03719150297',
         role: 'admin',
@@ -122,13 +189,18 @@ export const onRequestPost = async (context: { request: Request; env?: any }) =>
       return jsonResponse({ user, token }, 200, request);
     }
 
-    if (cleanEmail === 'ali@atal.com' && rawPass === 'Ali@297') {
+    if (cleanEmail === 'ali@atal.pak' && rawPass === 'Ali@297') {
+      if (requestedPortal === 'customer') {
+        return jsonResponse({
+          error: 'Administrator and staff accounts must sign in through the Admin / Staff Portal at the bottom of the website.',
+        }, 403, request);
+      }
       const user = {
         id: 'usr_emp_ali',
-        email: 'ali@atal.com',
-        full_name: 'Ali (Store Manager)',
+        email: 'ali@atal.pak',
+        full_name: 'Ali (Staff)',
         phone: '03719150297',
-        role: 'employee',
+        role: 'staff',
       };
       if (isSupabaseConfigured(env)) {
         const client = getSupabaseClient(env);

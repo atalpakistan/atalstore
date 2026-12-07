@@ -23,13 +23,22 @@ export const AuthModal: React.FC = () => {
 
   if (!isAuthModalOpen) return null;
 
+  const isGmailEmail = (val: string) => /^[a-z0-9._%+-]+@gmail\.com$/i.test(val.trim());
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!isGmailEmail(trimmedEmail)) {
+      setError('Customer accounts only support Gmail addresses (e.g. yourname@gmail.com).');
+      return;
+    }
+
     setLoading(true);
 
     if (mode === 'login') {
-      const res = await login(email, password);
+      const res = await login(trimmedEmail, password);
       if (!res.success) setError(res.error || 'Failed to sign in');
     } else {
       if (password !== confirmPassword) {
@@ -37,7 +46,7 @@ export const AuthModal: React.FC = () => {
         setLoading(false);
         return;
       }
-      const res = await register(fullName, email, password, confirmPassword, phone);
+      const res = await register(fullName, trimmedEmail, password, confirmPassword, phone);
       if (!res.success) setError(res.error || 'Failed to create account');
     }
     setLoading(false);
@@ -54,7 +63,7 @@ export const AuthModal: React.FC = () => {
               {mode === 'login' ? 'Customer Sign In' : 'Create Customer Account'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              ATAL STORE — Smart Shop. Live Better
+              ATAL STORE — Sign in with Gmail
             </p>
           </div>
           <button
@@ -136,19 +145,20 @@ export const AuthModal: React.FC = () => {
 
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
-              Email Address *
+              Gmail Address *
             </label>
             <div className="relative">
               <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 type="email"
                 required
-                placeholder="name@example.com"
+                placeholder="yourname@gmail.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full pl-10 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-[#093824]"
               />
             </div>
+            <p className="text-[11px] text-slate-400 mt-1">Only @gmail.com email addresses are accepted</p>
           </div>
 
           <div>

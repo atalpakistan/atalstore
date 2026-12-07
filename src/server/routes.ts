@@ -32,6 +32,7 @@ import {
   updateOrderStatusInSupabase,
   createOrderInSupabase,
   updateStaffPasswordInSupabase,
+  upsertStaffAccountInSupabase,
   uploadImageToSupabaseStorage,
   generateLiveDatabaseSchema,
   fetchNotificationsFromSupabase,
@@ -42,6 +43,71 @@ import {
 } from './supabaseStore.js';
 
 export const router = express.Router();
+
+type SyncDomain =
+  | 'products'
+  | 'categories'
+  | 'orders'
+  | 'banners'
+  | 'homepage'
+  | 'launch_soon'
+  | 'coupons'
+  | 'settings'
+  | 'staff'
+  | 'notifications';
+
+interface SyncStatePayload {
+  version: number;
+  updatedAt: string;
+  domains: Record<string, number>;
+}
+
+function getSyncState(): SyncStatePayload {
+  try {
+    const row = db.prepare("SELECT value FROM settings WHERE key = '_sync_state'").get() as { value: string } | undefined;
+    if (row?.value) {
+      const parsed = JSON.parse(row.value);
+      return {
+        version: Number(parsed.version) || 1,
+        updatedAt: parsed.updatedAt || new Date().toISOString(),
+        domains: parsed.domains && typeof parsed.domains === 'object' ? parsed.domains : {},
+      };
+    }
+  } catch {}
+  return { version: 1, updatedAt: new Date().toISOString(), domains: {} };
+}
+
+function bumpSyncState(domains: SyncDomain[]): SyncStatePayload {
+  const prev = getSyncState();
+  const nextVersion = (Number(prev.version) || 1) + 1;
+  const nowIso = new Date().toISOString();
+  const nextDomains = { ...(prev.domains || {}) };
+  for (const d of domains) {
+    nextDomains[d] = nextVersion;
+  }
+  const nextState: SyncStatePayload = {
+    version: nextVersion,
+    updatedAt: nowIso,
+    domains: nextDomains,
+  };
+  const serialized = JSON.stringify(nextState);
+  try {
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('_sync_state', ?)").run(serialized);
+  } catch {}
+  if (isSupabaseConfigured()) {
+    updateSettingsInSupabase({ _sync_state: serialized }).catch(() => {});
+  }
+  return nextState;
+}
+
+const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/i;
+function isValidGmail(email: string): boolean {
+  return GMAIL_REGEX.test(String(email || '').trim());
+}
+
+function isStaffOrAdminRole(role?: string | null): boolean {
+  return role === 'admin' || role === 'staff' || role === 'employee';
+}
 
 // Helper to parse JSON fields safely
 function safeJsonParse<T>(val: string | null | undefined, fallback: T): T {
@@ -113,9 +179,9 @@ function getAuthenticatedUser(req: Request) {
     let user = db.prepare('SELECT id, email, full_name, phone, role FROM customers WHERE id = ?').get(verified.userId) as any;
     if (!user) {
       if (verified.userId === 'usr_admin_uatal') {
-        user = { id: 'usr_admin_uatal', email: 'uatal.pk@gmail.com', full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' };
+        user = { id: 'usr_admin_uatal', email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' };
       } else if (verified.userId === 'usr_emp_ali') {
-        user = { id: 'usr_emp_ali', email: 'ali@atal.com', full_name: 'Ali (Store Manager)', phone: '03719150297', role: 'employee' };
+        user = { id: 'usr_emp_ali', email: 'ali@atal.pak', full_name: 'Ali (Staff)', phone: '03719150297', role: 'staff' };
       }
     }
     return user || null;
@@ -126,12 +192,25 @@ function getAuthenticatedUser(req: Request) {
 
 function requireAdmin(req: Request, res: Response, next: NextFunction) {
   const user = getAuthenticatedUser(req);
-  if (!user || (user.role !== 'admin' && user.role !== 'employee')) {
+  if (!user || !isStaffOrAdminRole(user.role)) {
     return res.status(403).json({ error: 'Unauthorized: Staff or Administrator access required' });
   }
   (req as any).user = user;
   next();
 }
+
+// Prevent proxy/browser caching on all admin endpoints
+router.use('/admin', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+// Lightweight public sync version check for cross-device storefront cache invalidation
+router.get('/sync-version', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const state = getSyncState();
+  res.json({ version: state.version, updatedAt: state.updatedAt });
+});
 
 // -------------------------------------------------------------
 // 1. PUBLIC STORE CONFIG & HOMEPAGE
@@ -147,6 +226,7 @@ const NUMERIC_SETTING_KEYS = new Set([
 function formatPublicSettings(rows: { key: string; value: string }[]): Record<string, any> {
   const settings: Record<string, any> = {};
   for (const r of rows) {
+    if (r.key.startsWith('_')) continue;
     if (r.value === 'true') {
       settings[r.key] = true;
     } else if (r.value === 'false') {
@@ -869,6 +949,8 @@ router.post('/orders', async (req, res) => {
       }
     }
 
+    bumpSyncState(['orders', 'products', 'notifications', 'coupons']);
+
     res.json({
       success: true,
       orderId: result.orderId,
@@ -1131,11 +1213,13 @@ router.all('/payments/jazzcash/callback', (req, res) => {
           INSERT INTO audit_logs (id, action, entity_type, entity_id, details)
           VALUES (?, 'PAYMENT_SUCCESS', 'ORDER', ?, ?)
         `).run(`aud_${Date.now()}`, result.orderId, JSON.stringify({ gateway: 'jazzcash', ref: result.txnRef }));
+        bumpSyncState(['orders', 'notifications']);
       }
       return res.redirect(`/order-success/${result.orderId}?payment=success&gateway=jazzcash`);
     } else {
       if (result.orderId) {
         db.prepare("UPDATE orders SET payment_status = 'failed' WHERE id = ?").run(result.orderId);
+        bumpSyncState(['orders']);
       }
       return res.redirect(`/checkout?error=Payment+verification+failed+or+cancelled&orderId=${result.orderId}`);
     }
@@ -1162,11 +1246,13 @@ router.all('/payments/easypaisa/callback', (req, res) => {
           INSERT INTO audit_logs (id, action, entity_type, entity_id, details)
           VALUES (?, 'PAYMENT_SUCCESS', 'ORDER', ?, ?)
         `).run(`aud_${Date.now()}`, result.orderId, JSON.stringify({ gateway: 'easypaisa', ref: result.txnRef }));
+        bumpSyncState(['orders', 'notifications']);
       }
       return res.redirect(`/order-success/${result.orderId}?payment=success&gateway=easypaisa`);
     } else {
       if (result.orderId) {
         db.prepare("UPDATE orders SET payment_status = 'failed' WHERE id = ?").run(result.orderId);
+        bumpSyncState(['orders']);
       }
       return res.redirect(`/checkout?error=Easypaisa+transaction+declined&orderId=${result.orderId}`);
     }
@@ -1187,7 +1273,7 @@ router.post('/payments/test-confirm', (req, res) => {
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
     const authUser = getAuthenticatedUser(req);
-    const isStaff = authUser && (authUser.role === 'admin' || authUser.role === 'employee');
+    const isStaff = authUser && isStaffOrAdminRole(authUser.role);
 
     const sandboxKey = gateway === 'jazzcash' ? 'jazzcash_sandbox' : 'easypaisa_sandbox';
     const sandboxRow = db.prepare('SELECT value FROM settings WHERE key = ?').get(sandboxKey) as { value: string } | undefined;
@@ -1209,10 +1295,12 @@ router.post('/payments/test-confirm', (req, res) => {
         INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details)
         VALUES (?, ?, 'TEST_PAYMENT_SUCCESS', 'ORDER', ?, ?)
       `).run(`aud_${Date.now()}`, authUser?.id || 'system', order_id, JSON.stringify({ gateway, txnRef, note: 'Approved in verified test mode' }));
+      bumpSyncState(['orders', 'notifications']);
 
       return res.json({ success: true, message: `${gateway} payment verified and approved!`, transaction_ref: txnRef });
     } else {
       db.prepare("UPDATE orders SET payment_status = 'failed', updated_at = datetime('now') WHERE id = ?").run(order_id);
+      bumpSyncState(['orders']);
       return res.json({ success: false, message: `${gateway} payment declined as requested for test verification.` });
     }
   } catch (err: any) {
@@ -1246,9 +1334,13 @@ router.post('/auth/register', async (req, res) => {
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
+    if (!isValidGmail(cleanEmail)) {
+      return res.status(400).json({ error: 'Customer registration is only allowed with a valid Gmail address (@gmail.com).' });
+    }
+
     const existing = db.prepare('SELECT id FROM customers WHERE email = ?').get(cleanEmail);
     if (existing) {
-      return res.status(400).json({ error: 'An account with this email address already exists' });
+      return res.status(400).json({ error: 'An account with this Gmail address already exists' });
     }
 
     const id = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1287,7 +1379,7 @@ router.post('/auth/register', async (req, res) => {
 
 router.post('/auth/login', (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, portal } = req.body;
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password required' });
     }
@@ -1295,8 +1387,13 @@ router.post('/auth/login', (req, res) => {
     const cleanEmail = String(email).trim().toLowerCase();
     const rawPass = String(password).trim();
     const passHash = hashPassword(rawPass);
+    const requestedPortal = portal === 'admin' || portal === 'customer' ? portal : undefined;
 
-    let user = db.prepare('SELECT * FROM customers WHERE email = ?').get(cleanEmail) as any;
+    if (requestedPortal === 'customer' && !isValidGmail(cleanEmail)) {
+      return res.status(400).json({ error: 'Customer login requires a valid Gmail address (@gmail.com).' });
+    }
+
+    let user = db.prepare('SELECT * FROM customers WHERE LOWER(email) = ?').get(cleanEmail) as any;
 
     if (user) {
       const storedBuf = Buffer.from(String(user.password_hash || ''), 'utf8');
@@ -1306,23 +1403,40 @@ router.post('/auth/login', (req, res) => {
       }
     } else {
       // Bootstrap initial staff row ONLY if it does not yet exist in customers table
-      if (cleanEmail === 'uatal.pk@gmail.com' && rawPass === 'Umer@9157') {
+      if (cleanEmail === 'uatal.pk@atal.pak' && rawPass === 'Umer@9157') {
         const id = 'usr_admin_uatal';
         db.prepare(`
           INSERT INTO customers (id, email, password_hash, full_name, phone, role)
           VALUES (?, ?, ?, 'Umer (Administrator)', '03719150297', 'admin')
         `).run(id, cleanEmail, passHash);
         user = { id, email: cleanEmail, full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' };
-      } else if (cleanEmail === 'ali@atal.com' && rawPass === 'Ali@297') {
+      } else if (cleanEmail === 'ali@atal.pak' && rawPass === 'Ali@297') {
         const id = 'usr_emp_ali';
         db.prepare(`
           INSERT INTO customers (id, email, password_hash, full_name, phone, role)
-          VALUES (?, ?, ?, 'Ali (Store Manager)', '03719150297', 'employee')
+          VALUES (?, ?, ?, 'Ali (Staff)', '03719150297', 'staff')
         `).run(id, cleanEmail, passHash);
-        user = { id, email: cleanEmail, full_name: 'Ali (Store Manager)', phone: '03719150297', role: 'employee' };
+        user = { id, email: cleanEmail, full_name: 'Ali (Staff)', phone: '03719150297', role: 'staff' };
       } else {
         return res.status(401).json({ error: 'Invalid email or password' });
       }
+    }
+
+    const userIsStaff = isStaffOrAdminRole(user.role);
+    if (requestedPortal === 'customer' && userIsStaff) {
+      return res.status(403).json({
+        error: 'Administrator and staff accounts must sign in through the Admin / Staff Portal at the bottom of the website.',
+      });
+    }
+    if (requestedPortal === 'admin' && !userIsStaff) {
+      return res.status(403).json({
+        error: 'Unauthorized: Customer accounts cannot sign in to the Admin / Staff Portal.',
+      });
+    }
+    if (!requestedPortal && !userIsStaff && !isValidGmail(cleanEmail)) {
+      return res.status(403).json({
+        error: 'Customer login requires a valid Gmail address (@gmail.com).',
+      });
     }
 
     const token = signAuthTokenSync(user.id, user.role);
@@ -1342,6 +1456,7 @@ router.post('/auth/login', (req, res) => {
 });
 
 router.get('/auth/me', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const user = getAuthenticatedUser(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
   res.json({ user });
@@ -1438,7 +1553,8 @@ router.post('/admin/supabase-sync-all', requireAdmin, async (req, res) => {
       return res.status(503).json({ error: 'Supabase credentials not configured' });
     }
 
-    const settingsRows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
+    const settingsRows = (db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[])
+      .filter((r) => !r.key.startsWith('_'));
     const settingsObj: Record<string, any> = {};
     for (const r of settingsRows) settingsObj[r.key] = r.value;
     await updateSettingsInSupabase(settingsObj);
@@ -1492,6 +1608,151 @@ router.post('/admin/supabase-sync-all', requireAdmin, async (req, res) => {
 });
 
 // -------------------------------------------------------------
+// ADMIN HELPERS, FAST BOOTSTRAP & LIVE SYNC STATE
+// -------------------------------------------------------------
+
+function buildAdminMetrics() {
+  const totalOrders = (db.prepare('SELECT COUNT(*) as c FROM orders').get() as { c: number }).c;
+  const todayOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE date(created_at) = date('now')").get() as { c: number }).c;
+  const pendingOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Pending'").get() as { c: number }).c;
+  const processingOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Processing' OR order_status = 'Confirmed'").get() as { c: number }).c;
+  const shippedOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Shipped' OR order_status = 'Ready to Ship'").get() as { c: number }).c;
+  const deliveredOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Delivered'").get() as { c: number }).c;
+  const cancelledOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Cancelled'").get() as { c: number }).c;
+
+  const rawOrders = db.prepare('SELECT * FROM orders ORDER BY created_at DESC').all() as any[];
+  const allNormalizedOrders = rawOrders.map(o => normalizeOrder(o));
+  const todayDateStr = new Date().toISOString().slice(0, 10);
+
+  let totalSales = 0;
+  let todaySales = 0;
+
+  for (const o of allNormalizedOrders) {
+    if (o.order_status !== 'Cancelled') {
+      let amt = Number(o.total_amount || 0);
+      if (amt <= 0 && Number(o.subtotal) > 0) {
+        amt = Math.max(0, Number(o.subtotal) - Number(o.discount || 0) + Number(o.shipping_fee !== undefined ? o.shipping_fee : 290));
+      }
+      totalSales += amt;
+
+      const orderDate = (o.created_at || '').slice(0, 10);
+      if (orderDate === todayDateStr || !o.created_at) {
+        todaySales += amt;
+      }
+    }
+  }
+
+  const lowStockProducts = db.prepare('SELECT id, name, sku, available_stock, low_stock_threshold FROM products WHERE available_stock <= low_stock_threshold').all();
+  const recentOrders = allNormalizedOrders.slice(0, 8);
+
+  return {
+    metrics: {
+      totalOrders,
+      todayOrders,
+      pendingOrders,
+      processingOrders,
+      shippedOrders,
+      deliveredOrders,
+      cancelledOrders,
+      totalSales,
+      todaySales,
+      lowStockProducts,
+      recentOrders
+    },
+    orders: allNormalizedOrders,
+  };
+}
+
+function buildAdminProducts() {
+  return (db.prepare(`
+    SELECT p.*, c.name as category_name, sc.name as subcategory_name 
+    FROM products p
+    LEFT JOIN categories c ON p.category_id = c.id
+    LEFT JOIN subcategories sc ON p.subcategory_id = sc.id
+    ORDER BY p.created_at DESC
+  `).all() as any[]).map(p => {
+    p.images = safeJsonParse(p.images, []);
+    p.variants = db.prepare('SELECT * FROM product_variants WHERE product_id = ?').all(p.id);
+    return p;
+  });
+}
+
+function buildAdminCategories() {
+  const cats = db.prepare('SELECT * FROM categories ORDER BY display_order ASC').all() as any[];
+  for (const c of cats) {
+    c.subcategories = db.prepare('SELECT * FROM subcategories WHERE category_id = ? ORDER BY display_order ASC').all(c.id);
+    const count = db.prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ?').get(c.id) as { c: number };
+    c.product_count = count.c;
+  }
+  return cats;
+}
+
+function buildAdminSettings() {
+  const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
+  const settings: Record<string, string> = {};
+  for (const r of rows) {
+    if (!r.key.startsWith('_')) settings[r.key] = r.value;
+  }
+  return settings;
+}
+
+function buildAdminStaff() {
+  return db.prepare(`
+    SELECT id, email, full_name, phone, role, created_at, updated_at
+    FROM customers
+    WHERE role IN ('admin', 'staff', 'employee')
+    ORDER BY role ASC, email ASC
+  `).all();
+}
+
+router.get('/admin/sync-state', requireAdmin, (_req, res) => {
+  try {
+    const syncState = getSyncState();
+    const unreadCount = (db.prepare('SELECT COUNT(*) as c FROM notifications WHERE is_read = 0').get() as { c: number }).c;
+    res.json({ ...syncState, unreadCount });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/admin/bootstrap', requireAdmin, async (_req, res) => {
+  try {
+    const { metrics, orders } = buildAdminMetrics();
+    const products = buildAdminProducts();
+    const categories = buildAdminCategories();
+    const banners = db.prepare('SELECT * FROM banners ORDER BY display_order ASC').all();
+    const sections = db.prepare('SELECT * FROM homepage_sections ORDER BY display_order ASC').all();
+    const launchSoon = db.prepare('SELECT * FROM launch_soon ORDER BY display_order ASC').all();
+    const coupons = db.prepare('SELECT * FROM coupons ORDER BY created_at DESC').all();
+    const settings = buildAdminSettings();
+    const staff = buildAdminStaff();
+    const notifications = db.prepare('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 100').all() as any[];
+    const unreadCount = notifications.filter(n => !n.is_read).length;
+    const dbStatus = await getSupabaseDiagnostics();
+    const syncState = getSyncState();
+
+    res.json({
+      metrics,
+      orders,
+      products,
+      categories,
+      banners,
+      sections,
+      launchSoon,
+      coupons,
+      settings,
+      staff,
+      notifications,
+      unreadCount,
+      dbStatus,
+      syncState,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// -------------------------------------------------------------
 // ADMIN NOTIFICATIONS SYSTEM ENDPOINTS
 // -------------------------------------------------------------
 
@@ -1518,6 +1779,7 @@ router.put('/admin/notifications/read-all', requireAdmin, async (req, res) => {
     if (isSupabaseConfigured()) {
       try { await markAllNotificationsReadInSupabase(); } catch {}
     }
+    bumpSyncState(['notifications']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1531,6 +1793,7 @@ router.put('/admin/notifications/:id/read', requireAdmin, async (req, res) => {
     if (isSupabaseConfigured()) {
       try { await markNotificationReadInSupabase(id); } catch {}
     }
+    bumpSyncState(['notifications']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1544,6 +1807,7 @@ router.delete('/admin/notifications/:id', requireAdmin, async (req, res) => {
     if (isSupabaseConfigured()) {
       try { await deleteNotificationInSupabase(id); } catch {}
     }
+    bumpSyncState(['notifications']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1552,54 +1816,8 @@ router.delete('/admin/notifications/:id', requireAdmin, async (req, res) => {
 
 router.get('/admin/metrics', requireAdmin, (req, res) => {
   try {
-    const totalOrders = (db.prepare('SELECT COUNT(*) as c FROM orders').get() as { c: number }).c;
-    const todayOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE date(created_at) = date('now')").get() as { c: number }).c;
-    const pendingOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Pending'").get() as { c: number }).c;
-    const processingOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Processing' OR order_status = 'Confirmed'").get() as { c: number }).c;
-    const shippedOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Shipped' OR order_status = 'Ready to Ship'").get() as { c: number }).c;
-    const deliveredOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Delivered'").get() as { c: number }).c;
-    const cancelledOrders = (db.prepare("SELECT COUNT(*) as c FROM orders WHERE order_status = 'Cancelled'").get() as { c: number }).c;
-
-    // Retrieve and normalize all orders to auto-heal item prices, subtotals, and total_amount
-    const rawOrders = db.prepare('SELECT * FROM orders ORDER BY created_at DESC').all() as any[];
-    const allNormalizedOrders = rawOrders.map(o => normalizeOrder(o));
-
-    const todayDateStr = new Date().toISOString().slice(0, 10);
-
-    let totalSales = 0;
-    let todaySales = 0;
-
-    for (const o of allNormalizedOrders) {
-      if (o.order_status !== 'Cancelled') {
-        let amt = Number(o.total_amount || 0);
-        if (amt <= 0 && Number(o.subtotal) > 0) {
-          amt = Math.max(0, Number(o.subtotal) - Number(o.discount || 0) + Number(o.shipping_fee !== undefined ? o.shipping_fee : 290));
-        }
-        totalSales += amt;
-
-        const orderDate = (o.created_at || '').slice(0, 10);
-        if (orderDate === todayDateStr || !o.created_at) {
-          todaySales += amt;
-        }
-      }
-    }
-
-    const lowStockProducts = db.prepare('SELECT id, name, sku, available_stock, low_stock_threshold FROM products WHERE available_stock <= low_stock_threshold').all();
-    const recentOrders = allNormalizedOrders.slice(0, 8);
-
-    res.json({
-      totalOrders,
-      todayOrders,
-      pendingOrders,
-      processingOrders,
-      shippedOrders,
-      deliveredOrders,
-      cancelledOrders,
-      totalSales,
-      todaySales,
-      lowStockProducts,
-      recentOrders
-    });
+    const { metrics } = buildAdminMetrics();
+    res.json(metrics);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1608,19 +1826,7 @@ router.get('/admin/metrics', requireAdmin, (req, res) => {
 // Admin Products CRUD
 router.get('/admin/products', requireAdmin, (req, res) => {
   try {
-    const products = (db.prepare(`
-      SELECT p.*, c.name as category_name, sc.name as subcategory_name 
-      FROM products p
-      LEFT JOIN categories c ON p.category_id = c.id
-      LEFT JOIN subcategories sc ON p.subcategory_id = sc.id
-      ORDER BY p.created_at DESC
-    `).all() as any[]).map(p => {
-      p.images = safeJsonParse(p.images, []);
-      p.variants = db.prepare('SELECT * FROM product_variants WHERE product_id = ?').all(p.id);
-      return p;
-    });
-
-    res.json(products);
+    res.json(buildAdminProducts());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1700,6 +1906,7 @@ router.post('/admin/products', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['products', 'categories']);
     res.json({ success: true, id, slug });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1809,6 +2016,7 @@ router.put('/admin/products/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['products', 'categories']);
     res.json({ success: true, slug });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1834,6 +2042,7 @@ router.delete('/admin/products/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['products', 'categories']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1878,6 +2087,7 @@ router.post('/admin/products/:id/duplicate', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['products', 'categories']);
     res.json({ success: true, id: newId, slug: newSlug });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1923,6 +2133,7 @@ router.post('/admin/categories', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['categories']);
     res.json({ success: true, id, slug });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1985,6 +2196,7 @@ router.put('/admin/categories/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['categories', 'products']);
     res.json({ success: true, slug });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2013,6 +2225,7 @@ router.delete('/admin/categories/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['categories']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2070,6 +2283,7 @@ router.put('/admin/orders/:id', requireAdmin, async (req, res) => {
 
     const updatedOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
 
+    bumpSyncState(['orders', 'notifications']);
     res.json({ success: true, order: normalizeOrder(updatedOrder) });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2114,6 +2328,7 @@ router.put('/admin/homepage', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['homepage']);
     res.json({ success: true, message: 'Homepage sections updated and persisted.' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2143,6 +2358,7 @@ router.post('/admin/banners', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['banners']);
     res.json({ success: true, id });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2166,6 +2382,7 @@ router.put('/admin/banners/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['banners']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2184,6 +2401,7 @@ router.delete('/admin/banners/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['banners']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2214,6 +2432,7 @@ router.post('/admin/launch-soon', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['launch_soon']);
     res.json({ success: true, id });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2237,6 +2456,7 @@ router.put('/admin/launch-soon/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['launch_soon']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2255,6 +2475,7 @@ router.delete('/admin/launch-soon/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['launch_soon']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2264,10 +2485,7 @@ router.delete('/admin/launch-soon/:id', requireAdmin, async (req, res) => {
 // Admin Settings (Header, Footer, Shipping, Gateways)
 router.get('/admin/settings', requireAdmin, (req, res) => {
   try {
-    const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
-    const settings: Record<string, string> = {};
-    for (const r of rows) settings[r.key] = r.value;
-    res.json(settings);
+    res.json(buildAdminSettings());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -2280,24 +2498,29 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Invalid JSON payload: Object required' });
     }
 
+    const cleanUpdates: Record<string, string> = {};
     const stmt = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(updates)) {
-      stmt.run(k, String(v ?? ''));
+      if (k.startsWith('_')) continue;
+      const valStr = String(v ?? '');
+      cleanUpdates[k] = valStr;
+      stmt.run(k, valStr);
     }
 
     db.prepare(`
       INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details)
       VALUES (?, ?, 'SETTINGS_UPDATED', 'SETTINGS', 'global', ?)
-    `).run(`aud_${Date.now()}`, (req as any).user.id, JSON.stringify({ keys: Object.keys(updates) }));
+    `).run(`aud_${Date.now()}`, (req as any).user.id, JSON.stringify({ keys: Object.keys(cleanUpdates) }));
 
     if (isSupabaseConfigured()) {
       try {
-        await updateSettingsInSupabase(updates);
+        await updateSettingsInSupabase(cleanUpdates);
       } catch (sbErr) {
         console.warn('Supabase settings sync warning:', sbErr);
       }
     }
 
+    bumpSyncState(['settings']);
     res.json({ success: true, message: 'Settings saved permanently.' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2354,6 +2577,7 @@ router.post('/admin/coupons', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['coupons']);
     res.json({ success: true, id });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2372,6 +2596,7 @@ router.delete('/admin/coupons/:id', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['coupons']);
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2434,13 +2659,7 @@ router.post('/admin/upload', requireAdmin, async (req, res) => {
 
 router.get('/admin/staff', requireAdmin, (req, res) => {
   try {
-    const staff = db.prepare(`
-      SELECT id, email, full_name, phone, role, created_at, updated_at
-      FROM customers
-      WHERE role IN ('admin', 'employee')
-      ORDER BY role ASC, email ASC
-    `).all();
-    res.json(staff);
+    res.json(buildAdminStaff());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -2474,6 +2693,7 @@ router.post('/admin/staff/update-password', requireAdmin, async (req, res) => {
       }
     }
 
+    bumpSyncState(['staff']);
     res.json({ success: true, message: `Password successfully updated for ${targetUser.email}` });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2482,19 +2702,23 @@ router.post('/admin/staff/update-password', requireAdmin, async (req, res) => {
 
 router.post('/admin/staff/reset-defaults', requireAdmin, async (req, res) => {
   try {
-    const adminEmail = 'uatal.pk@gmail.com';
+    const adminEmail = 'uatal.pk@atal.pak';
     const adminDefaultPass = 'Umer@9157';
     const adminHash = hashPassword(adminDefaultPass);
 
-    const empEmail = 'ali@atal.com';
-    const empDefaultPass = 'Ali@297';
-    const empHash = hashPassword(empDefaultPass);
+    const staffEmail = 'ali@atal.pak';
+    const staffDefaultPass = 'Ali@297';
+    const staffHash = hashPassword(staffDefaultPass);
+
+    // Clean up legacy emails if still present
+    db.prepare("DELETE FROM customers WHERE LOWER(email) = 'uatal.pk@gmail.com' AND LOWER(email) != LOWER(?)").run(adminEmail);
+    db.prepare("DELETE FROM customers WHERE LOWER(email) = 'ali@atal.com' AND LOWER(email) != LOWER(?)").run(staffEmail);
 
     let adminId = 'usr_admin_uatal';
-    const existingAdmin = db.prepare('SELECT id FROM customers WHERE email = ?').get(adminEmail) as any;
+    const existingAdmin = db.prepare('SELECT id FROM customers WHERE LOWER(email) = LOWER(?)').get(adminEmail) as any;
     if (existingAdmin) {
       adminId = existingAdmin.id;
-      db.prepare("UPDATE customers SET password_hash = ?, role = 'admin', updated_at = datetime('now') WHERE id = ?").run(adminHash, existingAdmin.id);
+      db.prepare("UPDATE customers SET email = ?, password_hash = ?, full_name = 'Umer (Administrator)', role = 'admin', updated_at = datetime('now') WHERE id = ?").run(adminEmail, adminHash, existingAdmin.id);
     } else {
       db.prepare(`
         INSERT INTO customers (id, email, password_hash, full_name, phone, role)
@@ -2502,22 +2726,38 @@ router.post('/admin/staff/reset-defaults', requireAdmin, async (req, res) => {
       `).run(adminId, adminEmail, adminHash);
     }
 
-    let empId = 'usr_emp_ali';
-    const existingEmp = db.prepare('SELECT id FROM customers WHERE email = ?').get(empEmail) as any;
-    if (existingEmp) {
-      empId = existingEmp.id;
-      db.prepare("UPDATE customers SET password_hash = ?, role = 'employee', updated_at = datetime('now') WHERE id = ?").run(empHash, existingEmp.id);
+    let staffId = 'usr_emp_ali';
+    const existingStaff = db.prepare('SELECT id FROM customers WHERE LOWER(email) = LOWER(?)').get(staffEmail) as any;
+    if (existingStaff) {
+      staffId = existingStaff.id;
+      db.prepare("UPDATE customers SET email = ?, password_hash = ?, full_name = 'Ali (Staff)', role = 'staff', updated_at = datetime('now') WHERE id = ?").run(staffEmail, staffHash, existingStaff.id);
     } else {
       db.prepare(`
         INSERT INTO customers (id, email, password_hash, full_name, phone, role)
-        VALUES (?, ?, ?, 'Ali (Store Manager)', '03719150297', 'employee')
-      `).run(empId, empEmail, empHash);
+        VALUES (?, ?, ?, 'Ali (Staff)', '03719150297', 'staff')
+      `).run(staffId, staffEmail, staffHash);
     }
 
     if (isSupabaseConfigured()) {
       try {
-        await updateStaffPasswordInSupabase(adminId, adminHash);
-        await updateStaffPasswordInSupabase(empId, empHash);
+        await upsertStaffAccountInSupabase({
+          id: adminId,
+          email: adminEmail,
+          password_hash: adminHash,
+          full_name: 'Umer (Administrator)',
+          phone: '03719150297',
+          role: 'admin',
+          legacyEmails: ['uatal.pk@gmail.com'],
+        });
+        await upsertStaffAccountInSupabase({
+          id: staffId,
+          email: staffEmail,
+          password_hash: staffHash,
+          full_name: 'Ali (Staff)',
+          phone: '03719150297',
+          role: 'staff',
+          legacyEmails: ['ali@atal.com'],
+        });
       } catch (sbErr) {
         console.warn('Supabase staff reset sync warning:', sbErr);
       }
@@ -2528,13 +2768,14 @@ router.post('/admin/staff/reset-defaults', requireAdmin, async (req, res) => {
       VALUES (?, ?, 'STAFF_PASSWORDS_RESET_TO_DEFAULT', 'SYSTEM', 'STAFF', ?)
     `).run(`aud_${Date.now()}`, (req as any).user.id, JSON.stringify({
       admin: adminEmail,
-      employee: empEmail,
+      staff: staffEmail,
       timestamp: new Date().toISOString()
     }));
 
+    bumpSyncState(['staff']);
     res.json({
       success: true,
-      message: 'Default passwords restored: Admin (uatal.pk@gmail.com -> Umer@9157) & Employee (ali@atal.com -> Ali@297).'
+      message: 'Default passwords restored: Admin (uatal.pk@atal.pak -> Umer@9157) & Staff (ali@atal.pak -> Ali@297).'
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2551,7 +2792,7 @@ router.get('/admin/backup/export', requireAdmin, (req, res) => {
       version: '1.0.0',
       exported_at: new Date().toISOString(),
       store_name: 'ATAL STORE',
-      settings: db.prepare('SELECT key, value FROM settings').all(),
+      settings: (db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[]).filter(r => !r.key.startsWith('_')),
       categories: db.prepare('SELECT * FROM categories').all(),
       subcategories: db.prepare('SELECT * FROM subcategories').all(),
       products: db.prepare('SELECT * FROM products').all(),
@@ -2658,6 +2899,19 @@ router.post('/admin/backup/import', requireAdmin, (req, res) => {
     });
 
     restoreTx();
+
+    bumpSyncState([
+      'products',
+      'categories',
+      'orders',
+      'banners',
+      'homepage',
+      'launch_soon',
+      'coupons',
+      'settings',
+      'staff',
+      'notifications',
+    ]);
 
     res.json({
       success: true,

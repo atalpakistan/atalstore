@@ -497,3 +497,87 @@ export function invalidateAllStoreCache() {
   catalogCache.clear();
   searchCache.clear();
 }
+
+// ---------------------------------------------------------------------------
+// Live Multi-Tab & Cross-Device Store Synchronization
+// ---------------------------------------------------------------------------
+const SYNC_CHANNEL_NAME = 'atal_store_sync';
+const SYNC_PING_KEY = 'atal_sync_ping';
+
+export interface SyncPingMessage {
+  domains: string[];
+  ts: number;
+}
+
+export function broadcastStoreSync(domains: string[]) {
+  if (typeof window === 'undefined') return;
+  const payload: SyncPingMessage = { domains, ts: Date.now() };
+  try {
+    if ('BroadcastChannel' in window) {
+      const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {
+    // Ignore BroadcastChannel unavailability
+  }
+  try {
+    localStorage.setItem(SYNC_PING_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function subscribeStoreSync(handler: (msg: SyncPingMessage) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  let ch: BroadcastChannel | null = null;
+  try {
+    if ('BroadcastChannel' in window) {
+      ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      ch.onmessage = (event) => {
+        if (event?.data && Array.isArray(event.data.domains)) {
+          handler(event.data as SyncPingMessage);
+        }
+      };
+    }
+  } catch {
+    ch = null;
+  }
+
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === SYNC_PING_KEY && e.newValue) {
+      try {
+        const parsed = JSON.parse(e.newValue);
+        if (parsed && Array.isArray(parsed.domains)) {
+          handler(parsed as SyncPingMessage);
+        }
+      } catch {
+        // Ignore malformed storage ping
+      }
+    }
+  };
+  window.addEventListener('storage', onStorage);
+
+  return () => {
+    try {
+      ch?.close();
+    } catch {}
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+export async function fetchSyncVersion(): Promise<{ version: number; updatedAt: string; domains: Record<string, number> } | null> {
+  try {
+    const { ok, data } = await safeFetchJson<{ version: number; updatedAt: string; domains: Record<string, number> }>(
+      '/api/sync-version',
+      { cache: 'no-store' }
+    );
+    if (ok && data && typeof data.version === 'number') {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+

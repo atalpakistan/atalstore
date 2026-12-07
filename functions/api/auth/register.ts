@@ -80,12 +80,16 @@ export const onRequestPost = async (context: { request: Request; env?: any }) =>
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
+    if (!/^[a-z0-9._%+-]+@gmail\.com$/i.test(cleanEmail)) {
+      return jsonResponse({ error: 'Customer registration is only allowed with a valid Gmail address (@gmail.com).' }, 400, request);
+    }
+
     const id = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const passHash = await computeHmacSha256(String(password).trim());
 
     const { data: existing } = await client.from('customers').select('id').eq('email', cleanEmail).maybeSingle();
     if (existing) {
-      return jsonResponse({ error: 'An account with this email address already exists' }, 400, request);
+      return jsonResponse({ error: 'An account with this Gmail address already exists' }, 400, request);
     }
 
     const { error: insErr } = await client.from('customers').insert({

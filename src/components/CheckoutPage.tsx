@@ -41,7 +41,7 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
   onOrderSuccess,
 }) => {
   const { items, subtotal, clearCart, reconcileProducts } = useCart();
-  const { user } = useAuth();
+  const { user, token } = useAuth();
 
   const [fullName, setFullName] = useState(user?.full_name || '');
   const [email, setEmail] = useState(user?.email || '');
@@ -285,10 +285,15 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({
         variant_id: it.variant_id
       })));
 
+      const orderHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) {
+        orderHeaders.Authorization = `Bearer ${token}`;
+      }
+
       // 1. Submit Order to transactional backend
       const res = await fetch('/api/orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: orderHeaders,
         body: JSON.stringify({
           customer_id: user?.id,
           customer_name: fullName.trim(),

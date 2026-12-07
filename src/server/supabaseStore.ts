@@ -1308,11 +1308,53 @@ export async function fetchStaffFromSupabase(envObj?: any): Promise<any[] | null
   const { data, error } = await client
     .from('customers')
     .select('id, email, full_name, phone, role, created_at, updated_at')
-    .in('role', ['admin', 'employee'])
+    .in('role', ['admin', 'staff', 'employee'])
     .order('role', { ascending: true });
 
   if (error || !data) return null;
   return data;
+}
+
+export async function upsertStaffAccountInSupabase(
+  staff: {
+    id: string;
+    email: string;
+    password_hash: string;
+    full_name: string;
+    phone: string;
+    role: string;
+    legacyEmails?: string[];
+  },
+  envObj?: any
+): Promise<{ success: boolean; error?: string }> {
+  const client = getSupabaseClient(envObj);
+  if (!client) return { success: false, error: 'Database not configured: Missing SUPABASE_URL / key' };
+
+  try {
+    if (staff.legacyEmails && staff.legacyEmails.length > 0) {
+      await client.from('customers').delete().in('email', staff.legacyEmails).neq('id', staff.id);
+    }
+
+    const { error } = await client.from('customers').upsert(
+      {
+        id: staff.id,
+        email: staff.email,
+        password_hash: staff.password_hash,
+        full_name: staff.full_name,
+        phone: staff.phone,
+        role: staff.role,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to sync staff account' };
+  }
 }
 
 export async function updateStaffPasswordInSupabase(

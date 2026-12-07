@@ -309,6 +309,9 @@ export function initDatabase() {
   // Force update core store configurations to ensure logo and shipping threshold updates persist
   updateCoreSettings();
 
+  // Migrate legacy staff/admin usernames to official @atal.pak accounts
+  migrateStaffAccounts();
+
   // Seed default data if database is new
   seedDefaults();
 }
@@ -360,6 +363,72 @@ function updateCoreSettings() {
   const stmt = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(coreSettings)) {
     stmt.run(k, v);
+  }
+}
+
+function migrateStaffAccounts() {
+  try {
+    // Remove legacy unused seed admin if present
+    db.prepare("DELETE FROM customers WHERE email = 'admin@atalstore.pk' AND id = 'usr_admin_001'").run();
+
+    // 1. Migrate Administrator: uatal.pk@gmail.com -> uatal.pk@atal.pak
+    const newAdmin = db.prepare("SELECT id FROM customers WHERE LOWER(email) = 'uatal.pk@atal.pak'").get() as { id: string } | undefined;
+    const oldAdmin = db.prepare("SELECT id, password_hash, phone FROM customers WHERE LOWER(email) = 'uatal.pk@gmail.com'").get() as { id: string; password_hash: string; phone?: string } | undefined;
+
+    if (!newAdmin && oldAdmin) {
+      db.prepare(`
+        UPDATE customers
+        SET email = 'uatal.pk@atal.pak',
+            full_name = 'Umer (Administrator)',
+            role = 'admin',
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(oldAdmin.id);
+    } else if (newAdmin && oldAdmin && newAdmin.id !== oldAdmin.id) {
+      db.prepare('DELETE FROM customers WHERE id = ?').run(oldAdmin.id);
+    } else if (!newAdmin && !oldAdmin) {
+      db.prepare(`
+        INSERT OR IGNORE INTO customers (id, email, password_hash, full_name, phone, role)
+        VALUES ('usr_admin_uatal', 'uatal.pk@atal.pak', ?, 'Umer (Administrator)', '03719150297', 'admin')
+      `).run(hashPassword('Umer@9157'));
+    } else if (newAdmin) {
+      db.prepare(`
+        UPDATE customers SET role = 'admin', full_name = 'Umer (Administrator)' WHERE id = ?
+      `).run(newAdmin.id);
+    }
+
+    // 2. Migrate Staff: ali@atal.com -> ali@atal.pak (role: 'staff')
+    const newStaff = db.prepare("SELECT id FROM customers WHERE LOWER(email) = 'ali@atal.pak'").get() as { id: string } | undefined;
+    const oldStaff = db.prepare("SELECT id, password_hash, phone FROM customers WHERE LOWER(email) = 'ali@atal.com'").get() as { id: string; password_hash: string; phone?: string } | undefined;
+
+    if (!newStaff && oldStaff) {
+      db.prepare(`
+        UPDATE customers
+        SET email = 'ali@atal.pak',
+            full_name = 'Ali (Staff)',
+            role = 'staff',
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(oldStaff.id);
+    } else if (newStaff && oldStaff && newStaff.id !== oldStaff.id) {
+      db.prepare('DELETE FROM customers WHERE id = ?').run(oldStaff.id);
+    } else if (!newStaff && !oldStaff) {
+      db.prepare(`
+        INSERT OR IGNORE INTO customers (id, email, password_hash, full_name, phone, role)
+        VALUES ('usr_emp_ali', 'ali@atal.pak', ?, 'Ali (Staff)', '03719150297', 'staff')
+      `).run(hashPassword('Ali@297'));
+    } else if (newStaff) {
+      db.prepare(`
+        UPDATE customers SET role = 'staff', full_name = 'Ali (Staff)' WHERE id = ?
+      `).run(newStaff.id);
+    }
+
+    // Initialize sync version state if absent
+    db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('_sync_state', ?)").run(
+      JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), domains: {} })
+    );
+  } catch (err) {
+    console.error('Staff account migration warning:', err);
   }
 }
 
@@ -415,14 +484,14 @@ function seedDefaults() {
     insertSetting.run(k, v);
   }
 
-  // 2. Default Admin and Employee Users
+  // 2. Default Admin and Staff Users
   const insertCustomer = db.prepare(`
-    INSERT INTO customers (id, email, password_hash, full_name, phone, role)
+    INSERT OR IGNORE INTO customers (id, email, password_hash, full_name, phone, role)
     VALUES (?, ?, ?, ?, ?, ?)
   `);
   insertCustomer.run(
     'usr_admin_uatal',
-    'uatal.pk@gmail.com',
+    'uatal.pk@atal.pak',
     hashPassword('Umer@9157'),
     'Umer (Administrator)',
     '03719150297',
@@ -430,11 +499,11 @@ function seedDefaults() {
   );
   insertCustomer.run(
     'usr_emp_ali',
-    'ali@atal.com',
+    'ali@atal.pak',
     hashPassword('Ali@297'),
-    'Ali (Employee)',
+    'Ali (Staff)',
     '03719150297',
-    'employee'
+    'staff'
   );
 
   // 3. Homepage Sections (in exact required order)

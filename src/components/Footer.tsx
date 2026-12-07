@@ -19,7 +19,7 @@ export const Footer: React.FC<FooterProps> = ({
   onOpenTracking,
   onNavigateAdmin,
 }) => {
-  const { login } = useAuth();
+  const { isAdmin, adminLogin } = useAuth();
   const [activePolicyModal, setActivePolicyModal] = useState<{ title: string; content: string } | null>(null);
   const [showAdminLoginModal, setShowAdminLoginModal] = useState(false);
   const [adminEmail, setAdminEmail] = useState('');
@@ -35,17 +35,26 @@ export const Footer: React.FC<FooterProps> = ({
     setActivePolicyModal({ title, content });
   };
 
+  const handleAdminPortalClick = () => {
+    if (isAdmin) {
+      onNavigateAdmin?.();
+      return;
+    }
+    setAdminLoginError('');
+    setShowAdminLoginModal(true);
+  };
+
   const handleAdminLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminLoginError('');
     setAdminLoggingIn(true);
-    const res = await login(adminEmail, adminPassword);
+    const res = await adminLogin(adminEmail, adminPassword);
     if (!res.success) {
       setAdminLoginError(res.error || 'Invalid admin or staff credentials');
     } else {
       setShowAdminLoginModal(false);
       setAdminPassword('');
-      if (res.user?.role === 'admin' || res.user?.role === 'employee') {
+      if (res.user?.role === 'admin' || res.user?.role === 'staff' || res.user?.role === 'employee') {
         onNavigateAdmin?.();
       }
     }
@@ -265,11 +274,11 @@ export const Footer: React.FC<FooterProps> = ({
 
                     <div className="pt-3">
                       <button
-                        onClick={() => setShowAdminLoginModal(true)}
+                        onClick={handleAdminPortalClick}
                         className="w-full py-2 px-3 bg-emerald-950 hover:bg-emerald-900 text-amber-300 font-bold rounded-xl border border-emerald-800/80 flex items-center justify-center gap-1.5 transition shadow"
                       >
                         <Lock className="w-3.5 h-3.5" />
-                        <span>Admin / Staff Portal Login</span>
+                        <span>{isAdmin ? 'Open Admin / Staff Portal' : 'Admin / Staff Portal Login'}</span>
                       </button>
                     </div>
                   </>
@@ -323,14 +332,14 @@ export const Footer: React.FC<FooterProps> = ({
 
             <form onSubmit={handleAdminLoginSubmit} className="space-y-3.5 text-xs">
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Staff / Admin Email</label>
+                <label className="block font-semibold text-slate-700 mb-1">Admin / Staff Username</label>
                 <input
                   type="email"
                   required
                   value={adminEmail}
                   onChange={(e) => setAdminEmail(e.target.value)}
                   className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
-                  placeholder="Enter staff / admin email"
+                  placeholder="uatal.pk@atal.pak or ali@atal.pak"
                 />
               </div>
 

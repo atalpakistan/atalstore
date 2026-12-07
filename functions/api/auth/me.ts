@@ -23,6 +23,7 @@ function jsonResponse(data: any, status = 200, request?: Request) {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
       ...getCorsHeaders(request),
     },
   });
@@ -62,7 +63,7 @@ export const onRequestGet = async ({ request, env }: { request: Request; env?: a
     return jsonResponse({
       user: {
         id: 'usr_admin_uatal',
-        email: 'uatal.pk@gmail.com',
+        email: 'uatal.pk@atal.pak',
         full_name: 'Umer (Administrator)',
         phone: '03719150297',
         role: 'admin',
@@ -74,10 +75,10 @@ export const onRequestGet = async ({ request, env }: { request: Request; env?: a
     return jsonResponse({
       user: {
         id: 'usr_emp_ali',
-        email: 'ali@atal.com',
-        full_name: 'Ali (Store Manager)',
+        email: 'ali@atal.pak',
+        full_name: 'Ali (Staff)',
         phone: '03719150297',
-        role: 'employee',
+        role: 'staff',
       },
     }, 200, request);
   }

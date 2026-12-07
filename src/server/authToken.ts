@@ -118,6 +118,6 @@ export async function verifyAdminRequestAsync(
 
   const verified = await verifyAuthTokenAsync(token, envObj);
   if (!verified) return null;
-  if (verified.role !== 'admin' && verified.role !== 'employee') return null;
+  if (verified.role !== 'admin' && verified.role !== 'staff' && verified.role !== 'employee') return null;
   return verified;
 }

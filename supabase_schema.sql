@@ -364,6 +364,6 @@ INSERT INTO public.coupons (id, code, discount_type, discount_value, min_order_a
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO public.customers (id, email, password_hash, full_name, phone, role) VALUES
-  ('usr_admin_uatal', 'uatal.pk@gmail.com', 'a632bd66b16d10128eaec5bfd1eec25381a17faeaebf2fa2ecda8b8e05e55b6c', 'Umer (Administrator)', '03719150297', 'admin'),
-  ('usr_emp_ali', 'ali@atal.com', 'a632bd66b16d10128eaec5bfd1eec25381a17faeaebf2fa2ecda8b8e05e55b6c', 'Ali (Store Manager)', '03719150297', 'employee')
+  ('usr_admin_uatal', 'uatal.pk@atal.pak', '244e7e5c3d2185da27e6ee68b5b0585ebfa6fe506c14d3b69d653636f20638f2', 'Umer (Administrator)', '03719150297', 'admin'),
+  ('usr_emp_ali', 'ali@atal.pak', '5b657727a33adee4d8123f969803d10307d9b3f1aa22e0bd4068cc8a4600858f', 'Ali (Staff)', '03719150297', 'staff')
 ON CONFLICT (id) DO NOTHING;

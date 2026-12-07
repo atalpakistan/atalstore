@@ -1,5 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { safeFetchJson } from '../utils/api';
+import {
+  broadcastStoreSync,
+  invalidateAllStoreCache,
+  subscribeStoreSync,
+} from '../utils/pageCache';
 import {
   LayoutDashboard, Package, Grid, ShoppingCart, Image, Sparkles,
   Settings, Download, Upload, Clock, Ticket, Shield, RefreshCw,
@@ -113,12 +118,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onBackToStore,
   onNavigateProduct,
 }) => {
-  const { token, user, logout } = useAuth();
+  const { adminToken, adminUser, adminLogout } = useAuth();
   const [activeTab, setActiveTab] = useState<TabType>('overview');
 
   // Overview metrics state
   const [metrics, setMetrics] = useState<any>(null);
   const [loadingMetrics, setLoadingMetrics] = useState(false);
+  const [loadingBootstrap, setLoadingBootstrap] = useState(true);
   const [showImageGuideModal, setShowImageGuideModal] = useState(false);
 
   // Products state
@@ -197,10 +203,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  const authHeaders = {
+  const authHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`
+    Authorization: `Bearer ${adminToken || ''}`
   };
+
+  const syncVersionRef = useRef<number>(0);
+  const domainVersionsRef = useRef<Record<string, number>>({});
+  const notificationsRef = useRef<any[]>([]);
+  const audioAlertsRef = useRef<boolean>(true);
+  const syncInFlightRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    notificationsRef.current = notifications;
+  }, [notifications]);
+
+  useEffect(() => {
+    audioAlertsRef.current = audioAlertsEnabled;
+  }, [audioAlertsEnabled]);
 
   const playNotificationSound = () => {
     try {
@@ -222,18 +242,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const fetchNotifications = async () => {
-    const { ok, data } = await safeFetchJson<any>('/api/admin/notifications', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson<any>('/api/admin/notifications', {
+      headers: authHeaders,
+      cache: 'no-store',
+    });
     if (ok && data) {
       const newNotifs = data.notifications || [];
       const newUnread = data.unreadCount || 0;
+      const prevNotifs = notificationsRef.current;
 
       // Toast banner & sound chime when new notification arrives
-      if (notifications.length > 0) {
-        const latestNew = newNotifs.find((n: any) => !n.is_read && !notifications.some((old: any) => old.id === n.id));
+      if (prevNotifs.length > 0) {
+        const latestNew = newNotifs.find((n: any) => !n.is_read && !prevNotifs.some((old: any) => old.id === n.id));
         if (latestNew) {
           setToastNotif(latestNew);
           setTimeout(() => setToastNotif(null), 6500);
-          if (audioAlertsEnabled) {
+          if (audioAlertsRef.current) {
             playNotificationSound();
           }
         }
@@ -248,6 +272,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setNotifications(prev => prev.map(n => n.id === notifId ? { ...n, is_read: 1 } : n));
     setUnreadCount(prev => Math.max(0, prev - 1));
     await safeFetchJson(`/api/admin/notifications/${notifId}/read`, { method: 'PUT', headers: authHeaders });
+    broadcastStoreSync(['notifications']);
   };
 
   const handleMarkAllNotifsRead = async () => {
@@ -255,6 +280,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setUnreadCount(0);
     showFeedback('All notifications marked as read');
     await safeFetchJson('/api/admin/notifications/read-all', { method: 'PUT', headers: authHeaders });
+    broadcastStoreSync(['notifications']);
   };
 
   const handleDeleteNotif = async (notifId: string) => {
@@ -264,6 +290,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setUnreadCount(prev => Math.max(0, prev - 1));
     }
     await safeFetchJson(`/api/admin/notifications/${notifId}`, { method: 'DELETE', headers: authHeaders });
+    broadcastStoreSync(['notifications']);
   };
 
   const handleNotifClick = (notif: any) => {
@@ -359,62 +386,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // 1. Fetch Metrics
   const fetchMetrics = async () => {
     setLoadingMetrics(true);
-    const { ok, data } = await safeFetchJson('/api/admin/metrics', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/metrics', { headers: authHeaders, cache: 'no-store' });
     if (ok && data) setMetrics(data);
     setLoadingMetrics(false);
   };
 
   // 2. Fetch Products
   const fetchProducts = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/products', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/products', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) setProducts(data);
   };
 
   // 3. Fetch Categories
   const fetchCategories = async () => {
-    const { ok, data } = await safeFetchJson('/api/categories');
+    const { ok, data } = await safeFetchJson('/api/categories?fresh=1', { cache: 'no-store' });
     if (ok && Array.isArray(data)) setCategories(data);
   };
 
   // 4. Fetch Orders
   const fetchOrders = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/orders', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/orders', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) setOrders(data);
   };
 
   // 5. Fetch Banners
   const fetchBanners = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/banners', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/banners', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) setBanners(data);
   };
 
   // 6. Fetch Homepage Sections
   const fetchSections = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/homepage', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/homepage', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) setSections(data);
   };
 
   // 7. Fetch Launch Soon
   const fetchLaunchSoon = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/launch-soon', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/launch-soon', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) setLaunchSoon(data);
   };
 
   // 8. Fetch Coupons
   const fetchCoupons = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/coupons', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/coupons', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) setCoupons(data);
   };
 
   // 9. Fetch Settings
   const fetchSettings = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/settings', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson('/api/admin/settings', { headers: authHeaders, cache: 'no-store' });
     if (ok && data) setSettings(data);
   };
 
   // 10. Fetch Staff Accounts
   const fetchStaff = async () => {
-    const { ok, data } = await safeFetchJson<any[]>('/api/admin/staff', { headers: authHeaders });
+    const { ok, data } = await safeFetchJson<any[]>('/api/admin/staff', { headers: authHeaders, cache: 'no-store' });
     if (ok && Array.isArray(data)) {
       setStaffList(data);
       if (data.length > 0 && !selectedStaffUser) {
@@ -529,6 +556,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       if (ok) {
         showFeedback(data?.message || 'Data successfully synced to Supabase!', 'success');
+        invalidateAllStoreCache();
+        broadcastStoreSync(['settings', 'categories', 'products', 'homepage']);
         fetchDbStatus();
       } else {
         showFeedback(error || 'Sync failed: ensure tables are created in Supabase first', 'error');
@@ -539,23 +568,178 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setSyncingAll(false);
   };
 
-  useEffect(() => {
-    fetchDbStatus();
-    fetchMetrics();
-    fetchProducts();
-    fetchCategories();
-    fetchOrders();
-    fetchBanners();
-    fetchSections();
-    fetchLaunchSoon();
-    fetchCoupons();
-    fetchSettings();
-    fetchStaff();
-    fetchNotifications();
+  const refreshChangedDomains = useCallback(async (domainsToRefresh: string[]) => {
+    const tasks: Promise<any>[] = [];
+    const seen = new Set<string>(domainsToRefresh);
+    if (seen.has('products')) tasks.push(fetchProducts(), fetchMetrics());
+    if (seen.has('categories')) tasks.push(fetchCategories());
+    if (seen.has('orders')) {
+      if (!seen.has('products')) tasks.push(fetchMetrics());
+      tasks.push(fetchOrders(), fetchNotifications());
+    } else if (seen.has('notifications')) {
+      tasks.push(fetchNotifications());
+    }
+    if (seen.has('banners')) tasks.push(fetchBanners());
+    if (seen.has('homepage')) tasks.push(fetchSections());
+    if (seen.has('launch_soon')) tasks.push(fetchLaunchSoon());
+    if (seen.has('coupons')) tasks.push(fetchCoupons());
+    if (seen.has('settings')) tasks.push(fetchSettings());
+    if (seen.has('staff')) tasks.push(fetchStaff());
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+      invalidateAllStoreCache();
+    }
+  }, [adminToken]);
 
-    const notifTimer = setInterval(fetchNotifications, 10000);
-    return () => clearInterval(notifTimer);
-  }, [activeTab]);
+  const checkRemoteSyncState = useCallback(async (forceDomains?: string[]) => {
+    if (!adminToken || syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      const { ok, data } = await safeFetchJson<{
+        version: number;
+        updatedAt: string;
+        domains: Record<string, number>;
+        unreadCount?: number;
+      }>('/api/admin/sync-state', {
+        headers: authHeaders,
+        cache: 'no-store',
+      });
+      if (!ok || !data) return;
+
+      if (typeof data.unreadCount === 'number' && data.unreadCount !== unreadCount) {
+        setUnreadCount(data.unreadCount);
+      }
+
+      const prevVersion = syncVersionRef.current;
+      const incomingDomains = data.domains || {};
+      const changed: string[] = [];
+
+      if (data.version > prevVersion) {
+        for (const [dom, domVer] of Object.entries(incomingDomains)) {
+          if (Number(domVer) > Number(domainVersionsRef.current[dom] || 0)) {
+            changed.push(dom);
+          }
+        }
+        syncVersionRef.current = data.version;
+        domainVersionsRef.current = { ...incomingDomains };
+      }
+
+      if (forceDomains && forceDomains.length > 0) {
+        for (const d of forceDomains) {
+          if (!changed.includes(d)) changed.push(d);
+        }
+      }
+
+      if (changed.length > 0) {
+        await refreshChangedDomains(changed);
+      }
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }, [adminToken, unreadCount, refreshChangedDomains]);
+
+  // Single-request fast Admin Bootstrap on initial mount / login
+  useEffect(() => {
+    if (!adminToken) return;
+    let active = true;
+
+    async function loadBootstrap() {
+      setLoadingBootstrap(true);
+      setLoadingMetrics(true);
+      try {
+        const { ok, data } = await safeFetchJson<any>('/api/admin/bootstrap', {
+          headers: authHeaders,
+          cache: 'no-store',
+        });
+        if (!active) return;
+
+        if (ok && data && data.metrics) {
+          setMetrics(data.metrics);
+          if (Array.isArray(data.orders)) setOrders(data.orders);
+          if (Array.isArray(data.products)) setProducts(data.products);
+          if (Array.isArray(data.categories)) setCategories(data.categories);
+          if (Array.isArray(data.banners)) setBanners(data.banners);
+          if (Array.isArray(data.sections)) setSections(data.sections);
+          if (Array.isArray(data.launchSoon)) setLaunchSoon(data.launchSoon);
+          if (Array.isArray(data.coupons)) setCoupons(data.coupons);
+          if (data.settings) setSettings(data.settings);
+          if (Array.isArray(data.staff)) {
+            setStaffList(data.staff);
+            if (data.staff.length > 0) {
+              setSelectedStaffUser((prev) => prev || data.staff[0].id);
+            }
+          }
+          if (Array.isArray(data.notifications)) setNotifications(data.notifications);
+          if (typeof data.unreadCount === 'number') setUnreadCount(data.unreadCount);
+          if (data.dbStatus) setDbStatus(data.dbStatus);
+          if (data.syncState) {
+            syncVersionRef.current = Number(data.syncState.version) || 1;
+            domainVersionsRef.current = { ...(data.syncState.domains || {}) };
+          }
+        } else {
+          // Graceful fallback if bootstrap unavailable
+          await Promise.all([
+            fetchDbStatus(),
+            fetchMetrics(),
+            fetchProducts(),
+            fetchCategories(),
+            fetchOrders(),
+            fetchBanners(),
+            fetchSections(),
+            fetchLaunchSoon(),
+            fetchCoupons(),
+            fetchSettings(),
+            fetchStaff(),
+            fetchNotifications(),
+          ]);
+        }
+      } finally {
+        if (active) {
+          setLoadingMetrics(false);
+          setLoadingBootstrap(false);
+        }
+      }
+    }
+
+    loadBootstrap();
+    return () => {
+      active = false;
+    };
+  }, [adminToken]);
+
+  // Cross-device & cross-tab real-time sync watcher (lightweight 4s version check + focus/visibility + BroadcastChannel)
+  useEffect(() => {
+    if (!adminToken) return;
+
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') {
+        void checkRemoteSyncState();
+      }
+    }, 4000);
+
+    const onFocus = () => {
+      void checkRemoteSyncState();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void checkRemoteSyncState();
+      }
+    };
+
+    const unsubSync = subscribeStoreSync((msg) => {
+      void checkRemoteSyncState(msg.domains);
+    });
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      unsubSync();
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [adminToken, checkRemoteSyncState]);
 
   // Image Upload Helper
   const handleImageUploadFile = async (e: React.ChangeEvent<HTMLInputElement>, onUploaded: (url: string) => void) => {
@@ -605,6 +789,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       showFeedback(isNew ? 'Category created permanently' : 'Category updated permanently');
       setIsCategoryModalOpen(false);
       setEditingCategory(null);
+      invalidateAllStoreCache();
+      broadcastStoreSync(['categories', 'homepage']);
       fetchCategories();
     }
   };
@@ -616,6 +802,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       showFeedback(error || 'Failed to delete category', 'error');
     } else {
       showFeedback('Category deleted');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['categories', 'homepage']);
       fetchCategories();
     }
   };
@@ -646,6 +834,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     if (ok) {
       showFeedback(`Subcategory "${cleanName}" added to ${cat.name}!`);
+      invalidateAllStoreCache();
+      broadcastStoreSync(['categories', 'homepage']);
       fetchCategories();
     } else {
       showFeedback(error || 'Failed to add subcategory', 'error');
@@ -665,6 +855,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     if (ok) {
       showFeedback(`Subcategory deleted from ${cat.name}`);
+      invalidateAllStoreCache();
+      broadcastStoreSync(['categories', 'homepage']);
       fetchCategories();
     } else {
       showFeedback(error || 'Failed to delete subcategory', 'error');
@@ -697,6 +889,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       showFeedback(isNew ? 'Banner created permanently' : 'Banner updated permanently');
       setIsBannerModalOpen(false);
       setEditingBanner(null);
+      invalidateAllStoreCache();
+      broadcastStoreSync(['banners', 'homepage']);
       fetchBanners();
     }
   };
@@ -706,6 +900,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const { ok, error } = await safeFetchJson(`/api/admin/banners/${id}`, { method: 'DELETE', headers: authHeaders });
     if (ok) {
       showFeedback('Banner deleted');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['banners', 'homepage']);
       fetchBanners();
     } else {
       showFeedback(error || 'Failed to delete banner', 'error');
@@ -738,6 +934,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       showFeedback(isNew ? 'Upcoming drop created permanently' : 'Upcoming drop updated permanently');
       setIsLaunchSoonModalOpen(false);
       setEditingLaunchSoon(null);
+      invalidateAllStoreCache();
+      broadcastStoreSync(['launch_soon', 'homepage']);
       fetchLaunchSoon();
     }
   };
@@ -747,6 +945,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const { ok, error } = await safeFetchJson(`/api/admin/launch-soon/${id}`, { method: 'DELETE', headers: authHeaders });
     if (ok) {
       showFeedback('Launch Soon item deleted');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['launch_soon', 'homepage']);
       fetchLaunchSoon();
     } else {
       showFeedback(error || 'Failed to delete launch soon item', 'error');
@@ -786,6 +986,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       showFeedback(data?.message || 'Staff password successfully updated!');
       setNewStaffPassword('');
       setConfirmStaffPassword('');
+      broadcastStoreSync(['staff']);
       fetchStaff();
     }
   };
@@ -803,6 +1004,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } else {
       showFeedback(data?.message || 'Default passwords restored successfully!');
       setShowResetConfirmModal(false);
+      broadcastStoreSync(['staff']);
       fetchStaff();
     }
   };
@@ -845,6 +1047,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     showFeedback(isNew ? 'Product created successfully' : 'Product updated permanently');
     setIsProductModalOpen(false);
     setEditingProduct(null);
+    invalidateAllStoreCache();
+    broadcastStoreSync(['products', 'homepage']);
     fetchProducts();
     fetchMetrics();
   };
@@ -857,6 +1061,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
     if (ok) {
       showFeedback('Product deleted from database');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['products', 'homepage']);
       fetchProducts();
       fetchMetrics();
     } else {
@@ -871,6 +1077,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
     if (ok) {
       showFeedback('Product duplicated successfully');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['products', 'homepage']);
       fetchProducts();
       fetchMetrics();
     } else {
@@ -928,6 +1136,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       };
       setSelectedOrder(updated);
       setOrders((prev) => prev.map((ord) => (ord.id === selectedOrder.id ? updated : ord)));
+      broadcastStoreSync(['orders']);
       fetchOrders();
       fetchMetrics();
     } else {
@@ -956,6 +1165,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setSelectedOrder({ ...selectedOrder, order_status: newStatus as any });
         setOrderStatusDraft(newStatus);
       }
+      broadcastStoreSync(['orders']);
       fetchOrders();
       fetchMetrics();
     } else {
@@ -985,6 +1195,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setPaymentStatusDraft('paid');
         if (orderStatusDraft === 'Pending') setOrderStatusDraft('Confirmed');
       }
+      broadcastStoreSync(['orders']);
       fetchOrders();
       fetchMetrics();
     } else {
@@ -1004,6 +1215,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     if (ok) {
       showFeedback('Homepage section settings saved permanently');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['homepage']);
       fetchSections();
     } else {
       showFeedback(error || 'Failed to update homepage settings', 'error');
@@ -1022,6 +1235,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setSavingSettings(false);
     if (ok) {
       showFeedback('Global settings updated and persisted');
+      invalidateAllStoreCache();
+      broadcastStoreSync(['settings', 'homepage']);
       fetchSettings();
     } else {
       showFeedback(error || 'Failed to save settings', 'error');
@@ -1050,6 +1265,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ? 'Advance shipping charge on COD turned ON (mandatory)'
           : 'Advance shipping charge on COD turned OFF (pay full amount on delivery)'
       );
+      invalidateAllStoreCache();
+      broadcastStoreSync(['settings', 'homepage']);
       fetchSettings();
     } else {
       setSettings(settings);
@@ -1081,6 +1298,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (ok) {
       showFeedback(`Coupon ${newCouponCode.toUpperCase()} created permanently`);
       setNewCouponCode('');
+      broadcastStoreSync(['coupons']);
       fetchCoupons();
     } else {
       showFeedback(error || 'Failed to create coupon', 'error');
@@ -1125,9 +1343,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setImportStatus(data?.message || 'Restore completed');
         if (!dryRun) {
           showFeedback('Database successfully restored from backup!');
+          invalidateAllStoreCache();
+          broadcastStoreSync(['categories', 'products', 'banners', 'settings', 'homepage']);
           fetchMetrics();
           fetchProducts();
           fetchCategories();
+          fetchBanners();
+          fetchSettings();
         }
       }
     } catch (err: any) {
@@ -1352,9 +1574,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span className="hidden md:inline">Storefront</span>
           </button>
           <span className="text-emerald-400 hidden sm:inline">|</span>
-          <span className="text-slate-300 hidden lg:inline">{user?.email}</span>
+          <span className="text-slate-300 hidden lg:inline">{adminUser?.email}</span>
           <button
-            onClick={logout}
+            onClick={adminLogout}
             className="text-red-400 hover:text-red-300 transition"
           >
             Sign Out
@@ -1611,6 +1833,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Main Content Area */}
         <main className="flex-1 p-4 sm:p-8 overflow-x-hidden">
+          {loadingBootstrap && !metrics ? (
+            <div className="min-h-[50vh] flex flex-col items-center justify-center text-slate-400">
+              <RefreshCw className="w-8 h-8 animate-spin text-[#093824] mb-3" />
+              <p className="text-xs font-semibold text-slate-600">Loading Admin Portal...</p>
+            </div>
+          ) : (
+            <>
           
           {/* TAB 1: OVERVIEW METRICS */}
           {activeTab === 'overview' && (
@@ -4069,7 +4298,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Staff Accounts & Password Management
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Manage Administrator & Employee credentials, change staff passwords, and reset to default credentials
+                    Manage Administrator & Staff credentials, change passwords, and reset to default credentials
                   </p>
                 </div>
 
@@ -4096,7 +4325,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div>
                       <h3 className="font-bold text-slate-900 text-sm">Administrator Account</h3>
-                      <p className="text-xs text-emerald-700 font-mono font-medium">uatal.pk@gmail.com</p>
+                      <p className="text-xs text-emerald-700 font-mono font-medium">uatal.pk@atal.pak</p>
                     </div>
                   </div>
                   <div className="space-y-1.5 text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-100">
@@ -4121,7 +4350,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* Employee Card */}
+                {/* Staff Card */}
                 <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm relative overflow-hidden">
                   <div className="absolute top-0 right-0 bg-[#093824] text-amber-300 text-[10px] font-bold px-3 py-1 rounded-bl-xl uppercase tracking-wider">
                     Store Operations
@@ -4131,14 +4360,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <Users className="w-5 h-5" />
                     </div>
                     <div>
-                      <h3 className="font-bold text-slate-900 text-sm">Employee Account</h3>
-                      <p className="text-xs text-emerald-700 font-mono font-medium">ali@atal.com</p>
+                      <h3 className="font-bold text-slate-900 text-sm">Staff Account</h3>
+                      <p className="text-xs text-emerald-700 font-mono font-medium">ali@atal.pak</p>
                     </div>
                   </div>
                   <div className="space-y-1.5 text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-100">
                     <div className="flex justify-between">
                       <span className="text-slate-500">Access Role:</span>
-                      <span className="font-semibold text-slate-800 uppercase">employee</span>
+                      <span className="font-semibold text-slate-800 uppercase">staff</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-500">Default Password:</span>
@@ -4146,7 +4375,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-500">Store Role:</span>
-                      <span className="text-slate-700">Order Dispatch & Inventory Staff</span>
+                      <span className="text-slate-700">Full Store & Admin Operations</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-500">Current Status:</span>
@@ -4166,7 +4395,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <KeyRound className="w-5 h-5 text-[#093824]" />
                     <div>
                       <h3 className="font-bold text-slate-900 text-sm">Change Staff Password</h3>
-                      <p className="text-xs text-slate-500">Update credentials for either the administrator or employee account</p>
+                      <p className="text-xs text-slate-500">Update credentials for either the administrator or staff account</p>
                     </div>
                   </div>
 
@@ -4186,8 +4415,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           ))
                         ) : (
                           <>
-                            <option value="admin">uatal.pk@gmail.com (Administrator)</option>
-                            <option value="emp">ali@atal.com (Employee)</option>
+                            <option value="usr_admin_uatal">uatal.pk@atal.pak (Administrator)</option>
+                            <option value="usr_emp_ali">ali@atal.pak (Staff)</option>
                           </>
                         )}
                       </select>
@@ -4252,7 +4481,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </p>
                     <div className="mt-3 bg-white/90 p-3 rounded-xl border border-amber-200/60 text-xs space-y-1 font-mono">
                       <div><strong className="text-slate-800">Admin:</strong> Umer@9157</div>
-                      <div><strong className="text-slate-800">Employee:</strong> Ali@297</div>
+                      <div><strong className="text-slate-800">Staff:</strong> Ali@297</div>
                     </div>
                   </div>
 
@@ -4343,6 +4572,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
           )}
+            </>
+          )}
 
         </main>
       </div>
@@ -4362,11 +4593,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </p>
             <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs space-y-2 mb-6 font-mono">
               <div className="flex justify-between items-center">
-                <span className="text-slate-600">uatal.pk@gmail.com</span>
+                <span className="text-slate-600">uatal.pk@atal.pak</span>
                 <span className="font-bold text-amber-900 bg-amber-100 px-2 py-0.5 rounded">Umer@9157</span>
               </div>
               <div className="flex justify-between items-center">
-                <span className="text-slate-600">ali@atal.com</span>
+                <span className="text-slate-600">ali@atal.pak</span>
                 <span className="font-bold text-emerald-900 bg-emerald-100 px-2 py-0.5 rounded">Ali@297</span>
               </div>
             </div>

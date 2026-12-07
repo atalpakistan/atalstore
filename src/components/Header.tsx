@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Search, Heart, ShoppingBag, User as UserIcon, Shield, Menu, X, ArrowRight, Truck } from 'lucide-react';
+import { Search, Heart, ShoppingBag, User as UserIcon, Menu, X, ArrowRight, Truck } from 'lucide-react';
 import { useCart } from '../context/CartContext';
 import { useWishlist } from '../context/WishlistContext';
 import { useAuth } from '../context/AuthContext';
@@ -10,7 +10,6 @@ interface HeaderProps {
   onOpenSearch: () => void;
   onNavigateHome: () => void;
   onNavigateCategory: (slug: string) => void;
-  onNavigateAdmin: () => void;
   onNavigateOrders: () => void;
   onOpenTracking: () => void;
   onOpenWishlist?: () => void;
@@ -21,14 +20,13 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenSearch,
   onNavigateHome,
   onNavigateCategory,
-  onNavigateAdmin,
   onNavigateOrders,
   onOpenTracking,
   onOpenWishlist,
 }) => {
   const { itemCount, openCart } = useCart();
   const { count: wishlistCount } = useWishlist();
-  const { user, isAdmin, openAuthModal, logout } = useAuth();
+  const { user, openAuthModal, logout } = useAuth();
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [showAnnouncement, setShowAnnouncement] = useState(true);
@@ -177,19 +175,6 @@ export const Header: React.FC<HeaderProps> = ({
                     <p className="text-sm font-semibold text-slate-900 truncate">{user.full_name}</p>
                     <p className="text-xs text-emerald-700 truncate">{user.email}</p>
                   </div>
-
-                  {isAdmin && (
-                    <button
-                      onClick={() => {
-                        setShowUserMenu(false);
-                        onNavigateAdmin();
-                      }}
-                      className="w-full text-left px-4 py-2 text-sm text-emerald-800 font-semibold hover:bg-emerald-50 flex items-center gap-2"
-                    >
-                      <Shield className="w-4 h-4 text-emerald-600" />
-                      Admin Dashboard
-                    </button>
-                  )}
 
                   <button
                     onClick={() => {
