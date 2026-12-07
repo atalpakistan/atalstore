@@ -4357,7 +4357,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div>
                       <h3 className="font-bold text-slate-900 text-sm">Administrator Account</h3>
-                      <p className="text-xs text-emerald-700 font-mono font-medium">uatal.pk@atal.pak</p>
+                      <p className="text-xs text-emerald-700 font-medium">Confidential Access Account</p>
                     </div>
                   </div>
                   <div className="space-y-1.5 text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-100">
@@ -4366,12 +4366,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span className="font-semibold text-slate-800 uppercase">admin</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-500">Default Password:</span>
-                      <span className="font-mono font-bold text-amber-900 bg-amber-100/70 px-2 py-0.5 rounded">Umer@9157</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Support WhatsApp:</span>
-                      <span className="font-mono text-slate-700">03719150297</span>
+                      <span className="text-slate-500">Credentials:</span>
+                      <span className="font-semibold text-amber-900 bg-amber-100/70 px-2 py-0.5 rounded">Protected & Confidential</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-500">Current Status:</span>
@@ -4393,7 +4389,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div>
                       <h3 className="font-bold text-slate-900 text-sm">Staff Account</h3>
-                      <p className="text-xs text-emerald-700 font-mono font-medium">ali@atal.pak</p>
+                      <p className="text-xs text-emerald-700 font-medium">Confidential Access Account</p>
                     </div>
                   </div>
                   <div className="space-y-1.5 text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-100">
@@ -4402,8 +4398,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span className="font-semibold text-slate-800 uppercase">staff</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-500">Default Password:</span>
-                      <span className="font-mono font-bold text-emerald-900 bg-emerald-100/70 px-2 py-0.5 rounded">Ali@297</span>
+                      <span className="text-slate-500">Credentials:</span>
+                      <span className="font-semibold text-emerald-900 bg-emerald-100/70 px-2 py-0.5 rounded">Protected & Confidential</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-500">Store Role:</span>
@@ -4442,13 +4438,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {staffList.length > 0 ? (
                           staffList.map((st) => (
                             <option key={st.id} value={st.id}>
-                              {st.email} — {st.full_name || st.role} ({st.role.toUpperCase()})
+                              {st.role === 'admin' ? 'Administrator Account (ADMIN)' : 'Staff Account (STAFF)'}
                             </option>
                           ))
                         ) : (
                           <>
-                            <option value="usr_admin_uatal">uatal.pk@atal.pak (Administrator)</option>
-                            <option value="usr_emp_ali">ali@atal.pak (Staff)</option>
+                            <option value="usr_admin_uatal">Administrator Account (ADMIN)</option>
+                            <option value="usr_emp_ali">Staff Account (STAFF)</option>
                           </>
                         )}
                       </select>
@@ -4460,8 +4456,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="relative">
                           <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                           <input
-                            type="text"
+                            type="password"
                             required
+                            autoComplete="new-password"
                             placeholder="Enter new password"
                             value={newStaffPassword}
                             onChange={(e) => setNewStaffPassword(e.target.value)}
@@ -4475,8 +4472,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="relative">
                           <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                           <input
-                            type="text"
+                            type="password"
                             required
+                            autoComplete="new-password"
                             placeholder="Re-type password"
                             value={confirmStaffPassword}
                             onChange={(e) => setConfirmStaffPassword(e.target.value)}
@@ -4509,12 +4507,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <h3 className="font-bold text-slate-900 text-sm">Reset to Default Passwords</h3>
                     <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                      Need to restore official default access immediately? This feature resets both passwords back to default with one click:
+                      Need to restore official default access immediately? This restores default passwords for both Administrator and Staff accounts while keeping credentials confidential.
                     </p>
-                    <div className="mt-3 bg-white/90 p-3 rounded-xl border border-amber-200/60 text-xs space-y-1 font-mono">
-                      <div><strong className="text-slate-800">Admin:</strong> Umer@9157</div>
-                      <div><strong className="text-slate-800">Staff:</strong> Ali@297</div>
-                    </div>
                   </div>
 
                   <button
@@ -4618,19 +4612,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <h3 className="font-display text-xl font-bold text-slate-900 mb-2">
               Reset Passwords to Default?
             </h3>
-            <p className="text-xs text-slate-600 mb-4 leading-relaxed">
-              This will restore the default passwords for both official staff accounts:
+            <p className="text-xs text-slate-600 mb-6 leading-relaxed">
+              This will restore the default passwords for both Administrator and Staff accounts. Account usernames and passwords remain confidential and hidden for security.
             </p>
-            <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs space-y-2 mb-6 font-mono">
-              <div className="flex justify-between items-center">
-                <span className="text-slate-600">uatal.pk@atal.pak</span>
-                <span className="font-bold text-amber-900 bg-amber-100 px-2 py-0.5 rounded">Umer@9157</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="text-slate-600">ali@atal.pak</span>
-                <span className="font-bold text-emerald-900 bg-emerald-100 px-2 py-0.5 rounded">Ali@297</span>
-              </div>
-            </div>
             <div className="flex items-center justify-end gap-3">
               <button
                 type="button"

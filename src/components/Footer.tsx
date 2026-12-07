@@ -35,11 +35,20 @@ export const Footer: React.FC<FooterProps> = ({
     setActivePolicyModal({ title, content });
   };
 
+  const closeAdminLoginModal = () => {
+    setShowAdminLoginModal(false);
+    setAdminEmail('');
+    setAdminPassword('');
+    setAdminLoginError('');
+  };
+
   const handleAdminPortalClick = () => {
     if (isAdmin) {
       onNavigateAdmin?.();
       return;
     }
+    setAdminEmail('');
+    setAdminPassword('');
     setAdminLoginError('');
     setShowAdminLoginModal(true);
   };
@@ -52,8 +61,7 @@ export const Footer: React.FC<FooterProps> = ({
     if (!res.success) {
       setAdminLoginError(res.error || 'Invalid admin or staff credentials');
     } else {
-      setShowAdminLoginModal(false);
-      setAdminPassword('');
+      closeAdminLoginModal();
       if (res.user?.role === 'admin' || res.user?.role === 'staff' || res.user?.role === 'employee') {
         onNavigateAdmin?.();
       }
@@ -323,8 +331,9 @@ export const Footer: React.FC<FooterProps> = ({
                 </h3>
               </div>
               <button
-                onClick={() => setShowAdminLoginModal(false)}
+                onClick={closeAdminLoginModal}
                 className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+                aria-label="Close portal login"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -336,10 +345,11 @@ export const Footer: React.FC<FooterProps> = ({
                 <input
                   type="email"
                   required
+                  autoComplete="username"
                   value={adminEmail}
                   onChange={(e) => setAdminEmail(e.target.value)}
                   className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
-                  placeholder="uatal.pk@atal.pak or ali@atal.pak"
+                  placeholder="Enter admin or staff username"
                 />
               </div>
 
@@ -350,6 +360,7 @@ export const Footer: React.FC<FooterProps> = ({
                   <input
                     type="password"
                     required
+                    autoComplete="current-password"
                     value={adminPassword}
                     onChange={(e) => setAdminPassword(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
@@ -367,7 +378,7 @@ export const Footer: React.FC<FooterProps> = ({
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowAdminLoginModal(false)}
+                  onClick={closeAdminLoginModal}
                   className="px-3 py-2 bg-slate-100 text-slate-700 rounded-xl font-medium"
                 >
                   Cancel

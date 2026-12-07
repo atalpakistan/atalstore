@@ -3047,7 +3047,7 @@ router.post('/admin/staff/update-password', requireAdmin, async (req, res) => {
     }
 
     bumpSyncState(['staff']);
-    res.json({ success: true, message: `Password successfully updated for ${targetUser.email}` });
+    res.json({ success: true, message: 'Account password updated successfully.' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -3128,7 +3128,7 @@ router.post('/admin/staff/reset-defaults', requireAdmin, async (req, res) => {
     bumpSyncState(['staff']);
     res.json({
       success: true,
-      message: 'Default passwords restored: Admin (uatal.pk@atal.pak -> Umer@9157) & Staff (ali@atal.pak -> Ali@297).'
+      message: 'Default passwords restored successfully for Administrator and Staff accounts.'
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });

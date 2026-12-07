@@ -112,9 +112,10 @@ const AdminPortalGate: React.FC<{ onBackToStore: () => void }> = ({ onBackToStor
               <input
                 type="email"
                 required
+                autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="uatal.pk@atal.pak or ali@atal.pak"
+                placeholder="Enter admin or staff username"
                 className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#093824]"
               />
             </div>
@@ -127,6 +128,7 @@ const AdminPortalGate: React.FC<{ onBackToStore: () => void }> = ({ onBackToStor
               <input
                 type="password"
                 required
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter password"

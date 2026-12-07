@@ -1194,7 +1194,7 @@ export const onRequest = async (context: { request: Request; params: { path?: st
         await bumpEdgeSyncState(['staff'], env);
         return jsonResponse({
           success: true,
-          message: 'Default passwords restored: Admin (uatal.pk@atal.pak -> Umer@9157) & Staff (ali@atal.pak -> Ali@297).'
+          message: 'Default passwords restored successfully for Administrator and Staff accounts.'
         }, 200, noStoreHeaders, request);
       } catch (err: any) {
         return jsonResponse({ error: err?.message || 'Reset failed' }, 500, noStoreHeaders, request);
