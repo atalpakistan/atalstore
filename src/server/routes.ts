@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import { db, hashPassword } from './db.js';
-import { getRuntimeAuthSecret, TOKEN_MAX_AGE_MS } from './authToken.js';
+import { signAuthTokenAsync, verifyAuthTokenAsync } from './authToken.js';
 import { JazzCashGateway, EasypaisaGateway } from './payments.js';
 import {
   getSupabaseClient,
@@ -15,6 +15,7 @@ import {
   saveCategoryInSupabase,
   deleteCategoryInSupabase,
   fetchProductsFromSupabase,
+  fetchProductBySlugOrIdFromSupabase,
   saveProductInSupabase,
   deleteProductInSupabase,
   fetchBannersFromSupabase,
@@ -29,8 +30,10 @@ import {
   saveCouponInSupabase,
   deleteCouponInSupabase,
   fetchOrdersFromSupabase,
+  fetchCustomerOrdersFromSupabase,
   updateOrderStatusInSupabase,
   createOrderInSupabase,
+  fetchStaffFromSupabase,
   updateStaffPasswordInSupabase,
   upsertStaffAccountInSupabase,
   uploadImageToSupabaseStorage,
@@ -40,6 +43,10 @@ import {
   markNotificationReadInSupabase,
   markAllNotificationsReadInSupabase,
   deleteNotificationInSupabase,
+  fetchWishlistFromSupabase,
+  toggleWishlistInSupabase,
+  fetchProductsByIdsFromSupabase,
+  createReminderInSupabase,
 } from './supabaseStore.js';
 
 export const router = express.Router();
@@ -62,7 +69,7 @@ interface SyncStatePayload {
   domains: Record<string, number>;
 }
 
-function getSyncState(): SyncStatePayload {
+function getLocalSyncState(): SyncStatePayload {
   try {
     const row = db.prepare("SELECT value FROM settings WHERE key = '_sync_state'").get() as { value: string } | undefined;
     if (row?.value) {
@@ -77,8 +84,27 @@ function getSyncState(): SyncStatePayload {
   return { version: 1, updatedAt: new Date().toISOString(), domains: {} };
 }
 
+async function getSyncStateAsync(): Promise<SyncStatePayload> {
+  if (isSupabaseConfigured()) {
+    try {
+      const sbSettings = await fetchSettingsFromSupabase();
+      if (sbSettings && sbSettings._sync_state) {
+        const parsed = typeof sbSettings._sync_state === 'string'
+          ? JSON.parse(sbSettings._sync_state)
+          : sbSettings._sync_state;
+        return {
+          version: Number(parsed?.version) || 1,
+          updatedAt: parsed?.updatedAt || new Date().toISOString(),
+          domains: parsed?.domains && typeof parsed.domains === 'object' ? parsed.domains : {},
+        };
+      }
+    } catch {}
+  }
+  return getLocalSyncState();
+}
+
 function bumpSyncState(domains: SyncDomain[]): SyncStatePayload {
-  const prev = getSyncState();
+  const prev = getLocalSyncState();
   const nextVersion = (Number(prev.version) || 1) + 1;
   const nowIso = new Date().toISOString();
   const nextDomains = { ...(prev.domains || {}) };
@@ -109,6 +135,22 @@ function isStaffOrAdminRole(role?: string | null): boolean {
   return role === 'admin' || role === 'staff' || role === 'employee';
 }
 
+function stripInternalObjectSettings(settings: Record<string, any>): Record<string, any> {
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(settings || {})) {
+    if (!k.startsWith('_')) clean[k] = v;
+  }
+  return clean;
+}
+
+function stripPublicSensitiveSettings(settings: Record<string, any>): Record<string, any> {
+  const clean = stripInternalObjectSettings(settings);
+  delete clean['jazzcash_password'];
+  delete clean['jazzcash_integrity_salt'];
+  delete clean['easypaisa_hash_key'];
+  return clean;
+}
+
 // Helper to parse JSON fields safely
 function safeJsonParse<T>(val: string | null | undefined, fallback: T): T {
   if (!val) return fallback;
@@ -119,61 +161,29 @@ function safeJsonParse<T>(val: string | null | undefined, fallback: T): T {
   }
 }
 
-function signAuthTokenSync(userId: string, role: string): string {
-  const cleanUserId = String(userId).replace(/:/g, '_');
-  const cleanRole = String(role || 'customer').replace(/:/g, '_');
-  const issuedAt = Date.now();
-  const payload = `${cleanUserId}:${cleanRole}:${issuedAt}`;
-  const sigHex = crypto
-    .createHmac('sha256', getRuntimeAuthSecret())
-    .update(payload)
-    .digest('hex');
-  return Buffer.from(`${payload}:${sigHex}`, 'utf-8').toString('base64');
-}
-
-function verifyAuthTokenSync(token: string): { userId: string; role: string } | null {
-  try {
-    const decoded = Buffer.from(token.trim(), 'base64').toString('utf-8');
-    const parts = decoded.split(':');
-    if (parts.length !== 4) return null;
-
-    const [userId, role, tsStr, sigHex] = parts;
-    if (!userId || !role || !tsStr || !sigHex || !/^[0-9a-f]{64}$/i.test(sigHex)) {
-      return null;
-    }
-
-    const issuedAt = Number(tsStr);
-    const now = Date.now();
-    if (!Number.isFinite(issuedAt) || issuedAt > now + 5 * 60 * 1000 || now - issuedAt > TOKEN_MAX_AGE_MS) {
-      return null;
-    }
-
-    const expectedHex = crypto
-      .createHmac('sha256', getRuntimeAuthSecret())
-      .update(`${userId}:${role}:${tsStr}`)
-      .digest('hex');
-
-    const providedBuf = Buffer.from(sigHex.toLowerCase(), 'hex');
-    const expectedBuf = Buffer.from(expectedHex.toLowerCase(), 'hex');
-    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
-      return null;
-    }
-
-    return { userId, role };
-  } catch {
-    return null;
-  }
-}
-
-// Signed Session / Token Verification
-function getAuthenticatedUser(req: Request) {
+// Signed Session / Token Verification (Unified across Express & Cloudflare Edge)
+async function getAuthenticatedUserAsync(req: Request) {
   const authHeader = req.headers.authorization;
   if (!authHeader) return null;
   const token = authHeader.replace(/^Bearer\s+/i, '').trim();
   if (!token) return null;
 
-  const verified = verifyAuthTokenSync(token);
+  const verified = await verifyAuthTokenAsync(token);
   if (!verified) return null;
+
+  if (isSupabaseConfigured()) {
+    try {
+      const client = getSupabaseClient();
+      if (client) {
+        const { data: sbUser } = await client
+          .from('customers')
+          .select('id, email, full_name, phone, role')
+          .eq('id', verified.userId)
+          .maybeSingle();
+        if (sbUser) return sbUser;
+      }
+    } catch {}
+  }
 
   try {
     let user = db.prepare('SELECT id, email, full_name, phone, role FROM customers WHERE id = ?').get(verified.userId) as any;
@@ -190,8 +200,8 @@ function getAuthenticatedUser(req: Request) {
   }
 }
 
-function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  const user = getAuthenticatedUser(req);
+async function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const user = await getAuthenticatedUserAsync(req);
   if (!user || !isStaffOrAdminRole(user.role)) {
     return res.status(403).json({ error: 'Unauthorized: Staff or Administrator access required' });
   }
@@ -206,9 +216,9 @@ router.use('/admin', (_req, res, next) => {
 });
 
 // Lightweight public sync version check for cross-device storefront cache invalidation
-router.get('/sync-version', (_req, res) => {
+router.get('/sync-version', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const state = getSyncState();
+  const state = await getSyncStateAsync();
   res.json({ version: state.version, updatedAt: state.updatedAt });
 });
 
@@ -245,10 +255,14 @@ function formatPublicSettings(rows: { key: string; value: string }[]): Record<st
   return settings;
 }
 
-router.get(['/config', '/settings'], (req, res) => {
+router.get(['/config', '/settings'], async (req, res) => {
   try {
     const isFresh = req.query.fresh === '1';
     res.setHeader('Cache-Control', isFresh ? 'no-store' : 'public, max-age=30, stale-while-revalidate=120');
+    if (isSupabaseConfigured()) {
+      const sbSettings = await fetchSettingsFromSupabase();
+      if (sbSettings) return res.json(stripPublicSensitiveSettings(sbSettings));
+    }
     const rows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
     const settings = formatPublicSettings(rows);
     res.json(settings);
@@ -257,10 +271,35 @@ router.get(['/config', '/settings'], (req, res) => {
   }
 });
 
-router.get('/homepage', (req, res) => {
+router.get('/homepage', async (req, res) => {
   try {
     const isFresh = req.query.fresh === '1';
     res.setHeader('Cache-Control', isFresh ? 'no-store' : 'public, max-age=30, stale-while-revalidate=120');
+
+    if (isSupabaseConfigured()) {
+      const [sbSettings, sbSections, sbBanners, sbCats, sbProds, sbLaunch] = await Promise.all([
+        fetchSettingsFromSupabase(),
+        fetchSectionsFromSupabase(),
+        fetchBannersFromSupabase(),
+        fetchCategoriesFromSupabase(),
+        fetchProductsFromSupabase(),
+        fetchLaunchSoonFromSupabase(),
+      ]);
+      if (sbSettings && sbCats && sbProds) {
+        return res.json({
+          settings: stripPublicSensitiveSettings(sbSettings),
+          sections: sbSections && sbSections.length > 0 ? sbSections : db.prepare('SELECT * FROM homepage_sections ORDER BY display_order ASC').all(),
+          banners: sbBanners ? sbBanners.filter((b: any) => b.is_active) : [],
+          categories: sbCats,
+          festive_deals: sbProds.filter((p: any) => p.festive_deal === 1).slice(0, 10),
+          spotlight_products: sbProds.filter((p: any) => p.spotlight === 1).slice(0, 6),
+          new_launches: sbProds.filter((p: any) => p.new_launch === 1).slice(0, 10),
+          launch_soon: sbLaunch ? sbLaunch.filter((l: any) => l.is_active) : [],
+          catalog_sample: sbProds.slice(0, 12),
+        });
+      }
+    }
+
     // 1. Settings
     const settingRows = db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
     const settings = formatPublicSettings(settingRows);
@@ -365,10 +404,14 @@ router.get('/homepage', (req, res) => {
 // 2. CATEGORIES & TAXONOMY
 // -------------------------------------------------------------
 
-router.get('/categories', (req, res) => {
+router.get('/categories', async (req, res) => {
   try {
     const isFresh = req.query.fresh === '1';
     res.setHeader('Cache-Control', isFresh ? 'no-store' : 'public, max-age=60, stale-while-revalidate=180');
+    if (isSupabaseConfigured()) {
+      const sbCats = await fetchCategoriesFromSupabase();
+      if (sbCats) return res.json(sbCats);
+    }
     const cats = db.prepare('SELECT * FROM categories ORDER BY display_order ASC').all() as any[];
     for (const c of cats) {
       c.subcategories = db.prepare('SELECT * FROM subcategories WHERE category_id = ? ORDER BY display_order ASC').all(c.id);
@@ -385,7 +428,7 @@ router.get('/categories', (req, res) => {
 // 3. PRODUCTS & SEARCH
 // -------------------------------------------------------------
 
-router.get('/products', (req, res) => {
+router.get('/products', async (req, res) => {
   try {
     const isFresh = req.query.fresh === '1';
     res.setHeader('Cache-Control', isFresh ? 'no-store' : 'public, max-age=30, stale-while-revalidate=120');
@@ -404,6 +447,55 @@ router.get('/products', (req, res) => {
     const pageNum = Math.max(1, parseInt(page as string, 10) || 1);
     const limitNum = Math.max(1, Math.min(50, parseInt(limit as string, 10) || 12));
     const offset = (pageNum - 1) * limitNum;
+
+    if (isSupabaseConfigured()) {
+      const sbProds = await fetchProductsFromSupabase();
+      if (sbProds) {
+        let prods = [...sbProds];
+        if (category) {
+          const catStr = String(category);
+          prods = prods.filter((p: any) => p.category_id === catStr || p.category_slug === catStr);
+        }
+        if (subcategory) {
+          const subStr = String(subcategory);
+          prods = prods.filter((p: any) => p.subcategory_id === subStr || p.subcategory_slug === subStr);
+        }
+        if (brand) {
+          prods = prods.filter((p: any) => String(p.brand || '').toLowerCase() === String(brand).toLowerCase());
+        }
+        if (min_price !== undefined && min_price !== '') {
+          const minP = Number(min_price);
+          if (!isNaN(minP)) prods = prods.filter((p: any) => Number(p.sale_price || 0) >= minP);
+        }
+        if (max_price !== undefined && max_price !== '') {
+          const maxP = Number(max_price);
+          if (!isNaN(maxP)) prods = prods.filter((p: any) => Number(p.sale_price || 0) <= maxP);
+        }
+        if (search) {
+          const q = String(search).toLowerCase();
+          prods = prods.filter((p: any) =>
+            p.name?.toLowerCase().includes(q) ||
+            p.brand?.toLowerCase().includes(q) ||
+            p.description?.toLowerCase().includes(q) ||
+            p.sku?.toLowerCase().includes(q)
+          );
+        }
+        if (sort === 'price_asc') {
+          prods.sort((a: any, b: any) => Number(a.sale_price || 0) - Number(b.sale_price || 0));
+        } else if (sort === 'price_desc') {
+          prods.sort((a: any, b: any) => Number(b.sale_price || 0) - Number(a.sale_price || 0));
+        } else if (sort === 'popular') {
+          prods.sort((a: any, b: any) => (Number(b.reviews_count || 0) - Number(a.reviews_count || 0)) || (Number(b.rating || 0) - Number(a.rating || 0)));
+        } else {
+          prods.sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+        }
+        const total = prods.length;
+        return res.json({
+          products: prods.slice(offset, offset + limitNum),
+          pagination: { page: pageNum, limit: limitNum, total, totalPages: Math.max(1, Math.ceil(total / limitNum)) },
+        });
+      }
+    }
 
     const conditions: string[] = [];
     const params: any[] = [];
@@ -486,11 +578,16 @@ router.get('/products', (req, res) => {
 });
 
 // Unique Product URL Resolution with Redirect Support
-router.get('/products/:slug', (req, res) => {
+router.get('/products/:slug', async (req, res) => {
   try {
     const isFresh = req.query.fresh === '1';
     res.setHeader('Cache-Control', isFresh ? 'no-store' : 'public, max-age=30, stale-while-revalidate=120');
     const slug = req.params.slug;
+
+    if (isSupabaseConfigured()) {
+      const sbRes = await fetchProductBySlugOrIdFromSupabase(slug);
+      if (sbRes) return res.json(sbRes);
+    }
 
     // First direct lookup by slug or ID
     let product = db.prepare(`
@@ -546,11 +643,18 @@ router.get('/products/:slug', (req, res) => {
 });
 
 // Launch Soon Reminder Signup
-router.post('/reminders', (req, res) => {
+router.post('/reminders', async (req, res) => {
   try {
     const { launch_soon_id, email, phone } = req.body;
     if (!launch_soon_id || (!email && !phone)) {
       return res.status(400).json({ error: 'Launch Soon ID and either email or phone is required' });
+    }
+
+    if (isSupabaseConfigured()) {
+      const remRes = await createReminderInSupabase(launch_soon_id, email || null, phone || null);
+      if (remRes.success) {
+        return res.json({ success: true, message: 'You have been added to the VIP priority launch notification list!' });
+      }
     }
 
     const id = `rem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -566,13 +670,22 @@ router.post('/reminders', (req, res) => {
 });
 
 // Coupon Validation
-router.post('/coupons/validate', (req, res) => {
+router.post('/coupons/validate', async (req, res) => {
   try {
     const { code, subtotal } = req.body;
     if (!code) return res.status(400).json({ error: 'Coupon code required' });
 
     const numericSubtotal = Math.max(0, Number(subtotal) || 0);
-    const coupon = db.prepare('SELECT * FROM coupons WHERE UPPER(code) = UPPER(?) AND is_active = 1').get(String(code).trim()) as any;
+    let coupon: any = null;
+    if (isSupabaseConfigured()) {
+      const sbCoupons = await fetchCouponsFromSupabase();
+      if (sbCoupons) {
+        coupon = sbCoupons.find((c: any) => String(c.code || '').toUpperCase() === String(code).trim().toUpperCase() && c.is_active === 1);
+      }
+    }
+    if (!coupon) {
+      coupon = db.prepare('SELECT * FROM coupons WHERE UPPER(code) = UPPER(?) AND is_active = 1').get(String(code).trim()) as any;
+    }
     if (!coupon) {
       return res.status(404).json({ error: 'Invalid or expired coupon code' });
     }
@@ -624,6 +737,18 @@ router.post('/coupons/validate', (req, res) => {
 
 router.post('/orders', async (req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const sbRes = await createOrderInSupabase(req.body);
+      if (!sbRes.success) {
+        return res.status(400).json({ error: sbRes.error || 'Failed to place order' });
+      }
+      bumpSyncState(['orders', 'products', 'notifications', 'coupons']);
+      return res.json({
+        success: true,
+        orderId: sbRes.order.id,
+        order: sbRes.order,
+      });
+    }
     const {
       customer_id,
       customer_name,
@@ -1044,9 +1169,14 @@ function normalizeOrder(order: any) {
   return order;
 }
 
-router.get('/orders/my', (req, res) => {
-  const user = getAuthenticatedUser(req);
+router.get('/orders/my', async (req, res) => {
+  const user = await getAuthenticatedUserAsync(req);
   if (!user) return res.status(401).json({ error: 'Please log in to view your orders' });
+
+  if (isSupabaseConfigured()) {
+    const sbOrders = await fetchCustomerOrdersFromSupabase(user);
+    if (sbOrders) return res.json(sbOrders);
+  }
 
   const cleanPhone = user.phone ? user.phone.replace(/\D/g, '').slice(-10) : '';
 
@@ -1068,10 +1198,19 @@ router.get('/orders/my', (req, res) => {
 });
 
 // Order Lookup / Confirmation Detail
-router.get('/orders/:id', (req, res) => {
+router.get('/orders/:id', async (req, res) => {
   try {
     const rawId = (req.params.id || '').trim().replace(/^#/, '');
     const cleanDigits = rawId.replace(/\D/g, '');
+
+    if (isSupabaseConfigured()) {
+      const sbOrders = await fetchOrdersFromSupabase();
+      const match = sbOrders?.find((o: any) => {
+        const oid = String(o.id || '').toUpperCase();
+        return oid === rawId.toUpperCase() || oid === `ATL-${rawId.toUpperCase()}` || (cleanDigits && oid === cleanDigits);
+      });
+      if (match) return res.json(match);
+    }
 
     let order = db.prepare(`
       SELECT * FROM orders 
@@ -1099,7 +1238,7 @@ router.get('/orders/:id', (req, res) => {
 });
 
 // Public Order Tracking by Order ID (or Consignment #) and optional Phone
-router.post('/orders/track', (req, res) => {
+router.post('/orders/track', async (req, res) => {
   try {
     const { order_id, phone } = req.body;
     if (!order_id || !order_id.toString().trim()) {
@@ -1110,29 +1249,49 @@ router.post('/orders/track', (req, res) => {
     const cleanInputOrder = rawInput.replace(/^[#\s]+/, '').replace(/^order\s*#?\s*/i, '');
     const cleanDigits = rawInput.replace(/\D/g, '');
 
-    // Search by exact ID, stripped prefix (e.g. 582910 matching ATL-582910), or courier tracking number
-    let order = db.prepare(`
-      SELECT * FROM orders 
-      WHERE UPPER(TRIM(id)) = UPPER(?) 
-         OR UPPER(TRIM(id)) = UPPER(?)
-         OR UPPER(TRIM(id)) = UPPER(?)
-         OR (LENGTH(?) > 0 AND UPPER(TRIM(id)) = UPPER(?))
-         OR UPPER(TRIM(tracking_number)) = UPPER(?)
-         OR UPPER(TRIM(tracking_number)) = UPPER(?)
-         OR UPPER(TRIM(transaction_id)) = UPPER(?)
-         OR UPPER(TRIM(transaction_id)) = UPPER(?)
-      LIMIT 1
-    `).get(
-      rawInput,
-      cleanInputOrder,
-      `ATL-${cleanInputOrder}`,
-      cleanDigits,
-      cleanDigits,
-      rawInput,
-      cleanInputOrder,
-      rawInput,
-      cleanInputOrder
-    ) as any;
+    let order: any = null;
+    if (isSupabaseConfigured()) {
+      const sbOrders = await fetchOrdersFromSupabase();
+      const targetUpper = cleanInputOrder.toUpperCase();
+      order = sbOrders?.find((o: any) => {
+        const idUpper = String(o.id || '').toUpperCase();
+        const trkUpper = String(o.tracking_number || '').toUpperCase();
+        const txUpper = String(o.transaction_id || o.transaction_ref || '').toUpperCase();
+        return (
+          idUpper === targetUpper ||
+          idUpper === `ATL-${targetUpper}` ||
+          idUpper === targetUpper.replace(/^ATL-/, '') ||
+          trkUpper === targetUpper ||
+          txUpper === targetUpper
+        );
+      }) || null;
+    }
+
+    if (!order) {
+      // Search by exact ID, stripped prefix (e.g. 582910 matching ATL-582910), or courier tracking number
+      order = db.prepare(`
+        SELECT * FROM orders 
+        WHERE UPPER(TRIM(id)) = UPPER(?) 
+           OR UPPER(TRIM(id)) = UPPER(?)
+           OR UPPER(TRIM(id)) = UPPER(?)
+           OR (LENGTH(?) > 0 AND UPPER(TRIM(id)) = UPPER(?))
+           OR UPPER(TRIM(tracking_number)) = UPPER(?)
+           OR UPPER(TRIM(tracking_number)) = UPPER(?)
+           OR UPPER(TRIM(transaction_id)) = UPPER(?)
+           OR UPPER(TRIM(transaction_id)) = UPPER(?)
+        LIMIT 1
+      `).get(
+        rawInput,
+        cleanInputOrder,
+        `ATL-${cleanInputOrder}`,
+        cleanDigits,
+        cleanDigits,
+        rawInput,
+        cleanInputOrder,
+        rawInput,
+        cleanInputOrder
+      ) as any;
+    }
 
     if (!order) {
       return res.status(404).json({ error: `No active order found with identifier "${rawInput}". Please verify your Order Number or SMS receipt.` });
@@ -1147,7 +1306,7 @@ router.post('/orders/track', (req, res) => {
       }
     }
 
-    res.json(normalizeOrder(order));
+    res.json(Array.isArray(order.items) ? order : normalizeOrder(order));
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1262,7 +1421,7 @@ router.all('/payments/easypaisa/callback', (req, res) => {
 });
 
 // Test Simulation Confirm Endpoint (Restricted to active Sandbox mode or Admin staff)
-router.post('/payments/test-confirm', (req, res) => {
+router.post('/payments/test-confirm', async (req, res) => {
   try {
     const { order_id, gateway, status = 'success' } = req.body;
     if (!order_id || (gateway !== 'jazzcash' && gateway !== 'easypaisa')) {
@@ -1272,7 +1431,7 @@ router.post('/payments/test-confirm', (req, res) => {
     const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(order_id) as any;
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
-    const authUser = getAuthenticatedUser(req);
+    const authUser = await getAuthenticatedUserAsync(req);
     const isStaff = authUser && isStaffOrAdminRole(authUser.role);
 
     const sandboxKey = gateway === 'jazzcash' ? 'jazzcash_sandbox' : 'easypaisa_sandbox';
@@ -1343,6 +1502,16 @@ router.post('/auth/register', async (req, res) => {
       return res.status(400).json({ error: 'An account with this Gmail address already exists' });
     }
 
+    if (isSupabaseConfigured()) {
+      const sbClient = getSupabaseClient();
+      if (sbClient) {
+        const { data: sbExisting } = await sbClient.from('customers').select('id').eq('email', cleanEmail).maybeSingle();
+        if (sbExisting) {
+          return res.status(400).json({ error: 'An account with this Gmail address already exists' });
+        }
+      }
+    }
+
     const id = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const passHash = hashPassword(String(password).trim());
 
@@ -1367,7 +1536,7 @@ router.post('/auth/register', async (req, res) => {
       }
     }
 
-    const token = signAuthTokenSync(id, 'customer');
+    const token = await signAuthTokenAsync(id, 'customer');
     res.json({
       user: { id, email: cleanEmail, full_name: String(full_name).trim(), phone: cleanPhone, role: 'customer' },
       token
@@ -1377,7 +1546,7 @@ router.post('/auth/register', async (req, res) => {
   }
 });
 
-router.post('/auth/login', (req, res) => {
+router.post('/auth/login', async (req, res) => {
   try {
     const { email, password, portal } = req.body;
     if (!email || !password) {
@@ -1393,11 +1562,60 @@ router.post('/auth/login', (req, res) => {
       return res.status(400).json({ error: 'Customer login requires a valid Gmail address (@gmail.com).' });
     }
 
-    let user = db.prepare('SELECT * FROM customers WHERE LOWER(email) = ?').get(cleanEmail) as any;
+    let user: any = null;
+
+    // 1. Check Supabase first when configured so cross-device password changes & accounts apply immediately
+    if (isSupabaseConfigured()) {
+      const sbClient = getSupabaseClient();
+      if (sbClient) {
+        let { data: sbUser } = await sbClient
+          .from('customers')
+          .select('id, email, password_hash, full_name, phone, role')
+          .eq('email', cleanEmail)
+          .maybeSingle();
+
+        if (!sbUser && cleanEmail === 'uatal.pk@atal.pak') {
+          const legacyRes = await sbClient
+            .from('customers')
+            .select('id, email, password_hash, full_name, phone, role')
+            .eq('email', 'uatal.pk@gmail.com')
+            .maybeSingle();
+          if (legacyRes.data) {
+            await sbClient
+              .from('customers')
+              .update({ email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', role: 'admin', updated_at: new Date().toISOString() })
+              .eq('id', legacyRes.data.id);
+            sbUser = { ...legacyRes.data, email: 'uatal.pk@atal.pak', full_name: 'Umer (Administrator)', role: 'admin' };
+          }
+        } else if (!sbUser && cleanEmail === 'ali@atal.pak') {
+          const legacyRes = await sbClient
+            .from('customers')
+            .select('id, email, password_hash, full_name, phone, role')
+            .eq('email', 'ali@atal.com')
+            .maybeSingle();
+          if (legacyRes.data) {
+            await sbClient
+              .from('customers')
+              .update({ email: 'ali@atal.pak', full_name: 'Ali (Staff)', role: 'staff', updated_at: new Date().toISOString() })
+              .eq('id', legacyRes.data.id);
+            sbUser = { ...legacyRes.data, email: 'ali@atal.pak', full_name: 'Ali (Staff)', role: 'staff' };
+          }
+        }
+
+        if (sbUser) {
+          user = sbUser;
+        }
+      }
+    }
+
+    // 2. Fallback to local SQLite
+    if (!user) {
+      user = db.prepare('SELECT * FROM customers WHERE LOWER(email) = ?').get(cleanEmail) as any;
+    }
 
     if (user) {
-      const storedBuf = Buffer.from(String(user.password_hash || ''), 'utf8');
-      const givenBuf = Buffer.from(passHash, 'utf8');
+      const storedBuf = Buffer.from(String(user.password_hash || '').toLowerCase(), 'utf8');
+      const givenBuf = Buffer.from(passHash.toLowerCase(), 'utf8');
       if (storedBuf.length !== givenBuf.length || !crypto.timingSafeEqual(storedBuf, givenBuf)) {
         return res.status(401).json({ error: 'Invalid email or password' });
       }
@@ -1406,17 +1624,39 @@ router.post('/auth/login', (req, res) => {
       if (cleanEmail === 'uatal.pk@atal.pak' && rawPass === 'Umer@9157') {
         const id = 'usr_admin_uatal';
         db.prepare(`
-          INSERT INTO customers (id, email, password_hash, full_name, phone, role)
+          INSERT OR IGNORE INTO customers (id, email, password_hash, full_name, phone, role)
           VALUES (?, ?, ?, 'Umer (Administrator)', '03719150297', 'admin')
         `).run(id, cleanEmail, passHash);
         user = { id, email: cleanEmail, full_name: 'Umer (Administrator)', phone: '03719150297', role: 'admin' };
+        if (isSupabaseConfigured()) {
+          await upsertStaffAccountInSupabase({
+            id,
+            email: cleanEmail,
+            password_hash: passHash,
+            full_name: 'Umer (Administrator)',
+            phone: '03719150297',
+            role: 'admin',
+            legacyEmails: ['uatal.pk@gmail.com'],
+          }).catch(() => {});
+        }
       } else if (cleanEmail === 'ali@atal.pak' && rawPass === 'Ali@297') {
         const id = 'usr_emp_ali';
         db.prepare(`
-          INSERT INTO customers (id, email, password_hash, full_name, phone, role)
+          INSERT OR IGNORE INTO customers (id, email, password_hash, full_name, phone, role)
           VALUES (?, ?, ?, 'Ali (Staff)', '03719150297', 'staff')
         `).run(id, cleanEmail, passHash);
         user = { id, email: cleanEmail, full_name: 'Ali (Staff)', phone: '03719150297', role: 'staff' };
+        if (isSupabaseConfigured()) {
+          await upsertStaffAccountInSupabase({
+            id,
+            email: cleanEmail,
+            password_hash: passHash,
+            full_name: 'Ali (Staff)',
+            phone: '03719150297',
+            role: 'staff',
+            legacyEmails: ['ali@atal.com'],
+          }).catch(() => {});
+        }
       } else {
         return res.status(401).json({ error: 'Invalid email or password' });
       }
@@ -1439,7 +1679,7 @@ router.post('/auth/login', (req, res) => {
       });
     }
 
-    const token = signAuthTokenSync(user.id, user.role);
+    const token = await signAuthTokenAsync(user.id, user.role);
     res.json({
       user: {
         id: user.id,
@@ -1455,28 +1695,38 @@ router.post('/auth/login', (req, res) => {
   }
 });
 
-router.get('/auth/me', (req, res) => {
+router.get('/auth/me', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const user = getAuthenticatedUser(req);
+  const user = await getAuthenticatedUserAsync(req);
   if (!user) return res.status(401).json({ error: 'Not authenticated' });
   res.json({ user });
 });
 
 
 // Wishlist
-router.get('/wishlist', (req, res) => {
-  const user = getAuthenticatedUser(req);
+router.get('/wishlist', async (req, res) => {
+  const user = await getAuthenticatedUserAsync(req);
   if (!user) return res.json({ product_ids: [] });
+
+  if (isSupabaseConfigured()) {
+    const sbIds = await fetchWishlistFromSupabase(user.id);
+    if (sbIds) return res.json({ product_ids: sbIds });
+  }
 
   const rows = db.prepare('SELECT product_id FROM wishlist_items WHERE customer_id = ?').all(user.id) as { product_id: string }[];
   res.json({ product_ids: rows.map(r => r.product_id) });
 });
 
-router.post('/wishlist/toggle', (req, res) => {
-  const user = getAuthenticatedUser(req);
+router.post('/wishlist/toggle', async (req, res) => {
+  const user = await getAuthenticatedUserAsync(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to save your wishlist permanently.' });
 
   const { product_id } = req.body;
+  if (isSupabaseConfigured()) {
+    const sbToggle = await toggleWishlistInSupabase(user.id, product_id);
+    if (sbToggle) return res.json(sbToggle);
+  }
+
   const existing = db.prepare('SELECT id FROM wishlist_items WHERE customer_id = ? AND product_id = ?').get(user.id, product_id);
 
   if (existing) {
@@ -1489,11 +1739,16 @@ router.post('/wishlist/toggle', (req, res) => {
   }
 });
 
-router.post('/wishlist/products', (req, res) => {
+router.post('/wishlist/products', async (req, res) => {
   try {
     const { product_ids } = req.body;
     if (!Array.isArray(product_ids) || product_ids.length === 0) {
       return res.json({ products: [] });
+    }
+
+    if (isSupabaseConfigured()) {
+      const sbProducts = await fetchProductsByIdsFromSupabase(product_ids);
+      if (sbProducts) return res.json({ products: sbProducts });
     }
 
     const placeholders = product_ids.map(() => '?').join(',');
@@ -1705,48 +1960,19 @@ function buildAdminStaff() {
   `).all();
 }
 
-router.get('/admin/sync-state', requireAdmin, (_req, res) => {
+router.get('/admin/sync-state', requireAdmin, async (_req, res) => {
   try {
-    const syncState = getSyncState();
-    const unreadCount = (db.prepare('SELECT COUNT(*) as c FROM notifications WHERE is_read = 0').get() as { c: number }).c;
+    const syncState = await getSyncStateAsync();
+    let unreadCount = 0;
+    if (isSupabaseConfigured()) {
+      const sbNotifs = await fetchNotificationsFromSupabase();
+      if (sbNotifs) {
+        unreadCount = sbNotifs.filter((n: any) => !n.is_read).length;
+        return res.json({ ...syncState, unreadCount });
+      }
+    }
+    unreadCount = (db.prepare('SELECT COUNT(*) as c FROM notifications WHERE is_read = 0').get() as { c: number }).c;
     res.json({ ...syncState, unreadCount });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-router.get('/admin/bootstrap', requireAdmin, async (_req, res) => {
-  try {
-    const { metrics, orders } = buildAdminMetrics();
-    const products = buildAdminProducts();
-    const categories = buildAdminCategories();
-    const banners = db.prepare('SELECT * FROM banners ORDER BY display_order ASC').all();
-    const sections = db.prepare('SELECT * FROM homepage_sections ORDER BY display_order ASC').all();
-    const launchSoon = db.prepare('SELECT * FROM launch_soon ORDER BY display_order ASC').all();
-    const coupons = db.prepare('SELECT * FROM coupons ORDER BY created_at DESC').all();
-    const settings = buildAdminSettings();
-    const staff = buildAdminStaff();
-    const notifications = db.prepare('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 100').all() as any[];
-    const unreadCount = notifications.filter(n => !n.is_read).length;
-    const dbStatus = await getSupabaseDiagnostics();
-    const syncState = getSyncState();
-
-    res.json({
-      metrics,
-      orders,
-      products,
-      categories,
-      banners,
-      sections,
-      launchSoon,
-      coupons,
-      settings,
-      staff,
-      notifications,
-      unreadCount,
-      dbStatus,
-      syncState,
-    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1814,8 +2040,40 @@ router.delete('/admin/notifications/:id', requireAdmin, async (req, res) => {
   }
 });
 
-router.get('/admin/metrics', requireAdmin, (req, res) => {
+router.get('/admin/metrics', requireAdmin, async (_req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const [ordersList, productsList] = await Promise.all([
+        fetchOrdersFromSupabase(),
+        fetchProductsFromSupabase(),
+      ]);
+      if (ordersList && productsList) {
+        const todayDateStr = new Date().toISOString().slice(0, 10);
+        let totalSales = 0;
+        let todaySales = 0;
+        for (const o of ordersList) {
+          if (o.order_status !== 'Cancelled') {
+            const amt = Number(o.total_amount || 0);
+            totalSales += amt;
+            const orderDate = (o.created_at || '').slice(0, 10);
+            if (orderDate === todayDateStr || !o.created_at) todaySales += amt;
+          }
+        }
+        return res.json({
+          totalOrders: ordersList.length,
+          todayOrders: ordersList.filter((o: any) => (o.created_at || '').slice(0, 10) === todayDateStr).length,
+          pendingOrders: ordersList.filter((o: any) => o.order_status === 'Pending').length,
+          processingOrders: ordersList.filter((o: any) => o.order_status === 'Processing' || o.order_status === 'Confirmed').length,
+          shippedOrders: ordersList.filter((o: any) => o.order_status === 'Shipped' || o.order_status === 'Ready to Ship').length,
+          deliveredOrders: ordersList.filter((o: any) => o.order_status === 'Delivered').length,
+          cancelledOrders: ordersList.filter((o: any) => o.order_status === 'Cancelled').length,
+          totalSales,
+          todaySales,
+          lowStockProducts: productsList.filter((p: any) => (p.available_stock || 0) <= (p.low_stock_threshold || 5)),
+          recentOrders: ordersList.slice(0, 8),
+        });
+      }
+    }
     const { metrics } = buildAdminMetrics();
     res.json(metrics);
   } catch (err: any) {
@@ -1824,8 +2082,12 @@ router.get('/admin/metrics', requireAdmin, (req, res) => {
 });
 
 // Admin Products CRUD
-router.get('/admin/products', requireAdmin, (req, res) => {
+router.get('/admin/products', requireAdmin, async (_req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const sbProds = await fetchProductsFromSupabase();
+      if (sbProds) return res.json(sbProds);
+    }
     res.json(buildAdminProducts());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1919,7 +2181,17 @@ router.put('/admin/products/:id', requireAdmin, async (req, res) => {
     const p = req.body;
 
     const existingProduct = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
-    if (!existingProduct) return res.status(404).json({ error: 'Product not found' });
+    if (!existingProduct) {
+      if (isSupabaseConfigured()) {
+        const sbRes = await saveProductInSupabase({ ...p, id });
+        if (sbRes.success) {
+          bumpSyncState(['products', 'categories']);
+          return res.json({ success: true, slug: sbRes.slug });
+        }
+        return res.status(404).json({ error: sbRes.error || 'Product not found' });
+      }
+      return res.status(404).json({ error: 'Product not found' });
+    }
 
     // Handle slug change & redirect record
     let slug = (p.slug || existingProduct.slug).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -2052,7 +2324,21 @@ router.delete('/admin/products/:id', requireAdmin, async (req, res) => {
 // Duplicate product
 router.post('/admin/products/:id/duplicate', requireAdmin, async (req, res) => {
   try {
-    const original = db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id) as any;
+    let original = db.prepare('SELECT * FROM products WHERE id = ?').get(req.params.id) as any;
+    if (!original && isSupabaseConfigured()) {
+      const sbProds = await fetchProductsFromSupabase();
+      const sbOrig = sbProds?.find((p: any) => p.id === req.params.id);
+      if (sbOrig) {
+        const newId = `prod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const newSlug = `${sbOrig.slug}-copy-${Date.now().toString().slice(-4)}`;
+        const copy = { ...sbOrig, id: newId, slug: newSlug, sku: `${sbOrig.sku}-COPY`, name: `${sbOrig.name} (Copy)`, festive_deal: 0, spotlight: 0, new_launch: 0 };
+        const sbRes = await saveProductInSupabase(copy);
+        if (sbRes.success) {
+          bumpSyncState(['products', 'categories']);
+          return res.json({ success: true, id: newId, slug: newSlug });
+        }
+      }
+    }
     if (!original) return res.status(404).json({ error: 'Original product not found' });
 
     const newId = `prod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -2095,6 +2381,18 @@ router.post('/admin/products/:id/duplicate', requireAdmin, async (req, res) => {
 });
 
 // Admin Categories
+router.get('/admin/categories', requireAdmin, async (_req, res) => {
+  try {
+    if (isSupabaseConfigured()) {
+      const sbCats = await fetchCategoriesFromSupabase();
+      if (sbCats) return res.json(sbCats);
+    }
+    res.json(buildAdminCategories());
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.post('/admin/categories', requireAdmin, async (req, res) => {
   try {
     const { name, icon, image, description, display_order, subcategories } = req.body;
@@ -2144,7 +2442,17 @@ router.put('/admin/categories/:id', requireAdmin, async (req, res) => {
   try {
     const id = req.params.id;
     const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(id) as any;
-    if (!existing) return res.status(404).json({ error: 'Category not found' });
+    if (!existing) {
+      if (isSupabaseConfigured()) {
+        const sbRes = await saveCategoryInSupabase({ ...req.body, id });
+        if (sbRes.success) {
+          bumpSyncState(['categories', 'products']);
+          return res.json({ success: true, slug: sbRes.slug });
+        }
+        return res.status(404).json({ error: sbRes.error || 'Category not found' });
+      }
+      return res.status(404).json({ error: 'Category not found' });
+    }
 
     const { name, icon, image, description, display_order, subcategories } = req.body;
     const updatedName = name !== undefined ? name : existing.name;
@@ -2206,6 +2514,13 @@ router.put('/admin/categories/:id', requireAdmin, async (req, res) => {
 router.delete('/admin/categories/:id', requireAdmin, async (req, res) => {
   try {
     const id = req.params.id;
+    if (isSupabaseConfigured()) {
+      const sbRes = await deleteCategoryInSupabase(id);
+      if (!sbRes.success && sbRes.error?.includes('assigned products')) {
+        return res.status(400).json({ error: sbRes.error });
+      }
+    }
+
     // Check if category has products
     const productCount = (db.prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ?').get(id) as { c: number }).c;
     if (productCount > 0) {
@@ -2217,14 +2532,6 @@ router.delete('/admin/categories/:id', requireAdmin, async (req, res) => {
     db.prepare('DELETE FROM subcategories WHERE category_id = ?').run(id);
     db.prepare('DELETE FROM categories WHERE id = ?').run(id);
 
-    if (isSupabaseConfigured()) {
-      try {
-        await deleteCategoryInSupabase(id);
-      } catch (sbErr) {
-        console.warn('Supabase category delete sync warning:', sbErr);
-      }
-    }
-
     bumpSyncState(['categories']);
     res.json({ success: true });
   } catch (err: any) {
@@ -2233,8 +2540,12 @@ router.delete('/admin/categories/:id', requireAdmin, async (req, res) => {
 });
 
 // Admin Orders
-router.get('/admin/orders', requireAdmin, (req, res) => {
+router.get('/admin/orders', requireAdmin, async (_req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const sbOrders = await fetchOrdersFromSupabase();
+      if (sbOrders) return res.json(sbOrders);
+    }
     const rawOrders = db.prepare('SELECT * FROM orders ORDER BY created_at DESC').all() as any[];
     const orders = rawOrders.map(o => normalizeOrder(o));
     res.json(orders);
@@ -2247,7 +2558,19 @@ router.put('/admin/orders/:id', requireAdmin, async (req, res) => {
   try {
     const orderId = req.params.id;
     const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
-    if (!existing) return res.status(404).json({ error: 'Order not found' });
+    if (!existing) {
+      if (isSupabaseConfigured()) {
+        const sbRes = await updateOrderStatusInSupabase(orderId, req.body);
+        if (sbRes.success) {
+          bumpSyncState(['orders', 'notifications']);
+          const sbOrders = await fetchOrdersFromSupabase();
+          const updated = sbOrders?.find((o: any) => o.id === orderId);
+          return res.json({ success: true, order: updated || null });
+        }
+        return res.status(404).json({ error: sbRes.error || 'Order not found' });
+      }
+      return res.status(404).json({ error: 'Order not found' });
+    }
 
     const order_status = req.body.order_status !== undefined ? req.body.order_status : existing.order_status;
     const payment_status = req.body.payment_status !== undefined ? req.body.payment_status : existing.payment_status;
@@ -2291,8 +2614,12 @@ router.put('/admin/orders/:id', requireAdmin, async (req, res) => {
 });
 
 // Admin Homepage Sections Controls
-router.get('/admin/homepage', requireAdmin, (req, res) => {
+router.get('/admin/homepage', requireAdmin, async (_req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const sbSections = await fetchSectionsFromSupabase();
+      if (sbSections && sbSections.length > 0) return res.json(sbSections);
+    }
     const sections = db.prepare('SELECT * FROM homepage_sections ORDER BY display_order ASC').all();
     res.json(sections);
   } catch (err: any) {
@@ -2336,7 +2663,11 @@ router.put('/admin/homepage', requireAdmin, async (req, res) => {
 });
 
 // Admin Banners
-router.get('/admin/banners', requireAdmin, (req, res) => {
+router.get('/admin/banners', requireAdmin, async (_req, res) => {
+  if (isSupabaseConfigured()) {
+    const sbBanners = await fetchBannersFromSupabase();
+    if (sbBanners) return res.json(sbBanners);
+  }
   const banners = db.prepare('SELECT * FROM banners ORDER BY display_order ASC').all();
   res.json(banners);
 });
@@ -2409,7 +2740,11 @@ router.delete('/admin/banners/:id', requireAdmin, async (req, res) => {
 });
 
 // Admin Launch Soon Items
-router.get('/admin/launch-soon', requireAdmin, (req, res) => {
+router.get('/admin/launch-soon', requireAdmin, async (_req, res) => {
+  if (isSupabaseConfigured()) {
+    const sbItems = await fetchLaunchSoonFromSupabase();
+    if (sbItems) return res.json(sbItems);
+  }
   const items = db.prepare('SELECT * FROM launch_soon ORDER BY display_order ASC').all();
   res.json(items);
 });
@@ -2483,8 +2818,12 @@ router.delete('/admin/launch-soon/:id', requireAdmin, async (req, res) => {
 });
 
 // Admin Settings (Header, Footer, Shipping, Gateways)
-router.get('/admin/settings', requireAdmin, (req, res) => {
+router.get('/admin/settings', requireAdmin, async (_req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const sbSettings = await fetchSettingsFromSupabase();
+      if (sbSettings) return res.json(stripInternalObjectSettings(sbSettings));
+    }
     res.json(buildAdminSettings());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2528,7 +2867,11 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
 });
 
 // Admin Coupons
-router.get('/admin/coupons', requireAdmin, (req, res) => {
+router.get('/admin/coupons', requireAdmin, async (_req, res) => {
+  if (isSupabaseConfigured()) {
+    const sbCoupons = await fetchCouponsFromSupabase();
+    if (sbCoupons) return res.json(sbCoupons);
+  }
   const coupons = db.prepare('SELECT * FROM coupons ORDER BY created_at DESC').all();
   res.json(coupons);
 });
@@ -2657,8 +3000,12 @@ router.post('/admin/upload', requireAdmin, async (req, res) => {
 // 7.5. STAFF ACCOUNTS & PASSWORD MANAGEMENT
 // -------------------------------------------------------------
 
-router.get('/admin/staff', requireAdmin, (req, res) => {
+router.get('/admin/staff', requireAdmin, async (_req, res) => {
   try {
+    if (isSupabaseConfigured()) {
+      const sbStaff = await fetchStaffFromSupabase();
+      if (sbStaff && sbStaff.length > 0) return res.json(sbStaff);
+    }
     res.json(buildAdminStaff());
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -2672,12 +3019,18 @@ router.post('/admin/staff/update-password', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Valid user ID and new password (min 4 characters) are required.' });
     }
 
-    const targetUser = db.prepare('SELECT id, email, role FROM customers WHERE id = ?').get(user_id) as any;
+    let targetUser = db.prepare('SELECT id, email, role FROM customers WHERE id = ?').get(user_id) as any;
+    const passHash = hashPassword(new_password.trim());
+
+    if (!targetUser && isSupabaseConfigured()) {
+      const sbStaff = await fetchStaffFromSupabase();
+      targetUser = sbStaff?.find((s: any) => s.id === user_id) || null;
+    }
+
     if (!targetUser) {
       return res.status(404).json({ error: 'Staff account not found' });
     }
 
-    const passHash = hashPassword(new_password.trim());
     db.prepare("UPDATE customers SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(passHash, user_id);
 
     db.prepare(`

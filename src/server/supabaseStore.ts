@@ -196,30 +196,36 @@ export async function fetchCategoriesFromSupabase(envObj?: any): Promise<any[] |
   const client = getSupabaseClient(envObj);
   if (!client) return null;
 
-  const { data: cats, error } = await client
-    .from('categories')
-    .select('*')
-    .order('display_order', { ascending: true });
+  const [catRes, subRes, prodRes] = await Promise.all([
+    client.from('categories').select('*').order('display_order', { ascending: true }),
+    client.from('subcategories').select('*').order('display_order', { ascending: true }),
+    client.from('products').select('id, category_id'),
+  ]);
 
-  if (error || !cats) {
-    console.error('Supabase fetchCategories error:', error);
+  if (catRes.error || !catRes.data) {
+    console.error('Supabase fetchCategories error:', catRes.error);
     return null;
   }
 
-  for (const cat of cats) {
-    const { data: subs } = await client
-      .from('subcategories')
-      .select('*')
-      .eq('category_id', cat.id)
-      .order('display_order', { ascending: true });
-    cat.subcategories = subs || [];
-    const { count } = await client
-      .from('products')
-      .select('id', { count: 'exact', head: true })
-      .eq('category_id', cat.id);
-    cat.product_count = count || 0;
+  const subsByCat = new Map<string, any[]>();
+  for (const sub of subRes.data || []) {
+    const list = subsByCat.get(sub.category_id) || [];
+    list.push(sub);
+    subsByCat.set(sub.category_id, list);
   }
-  return cats;
+
+  const countsByCat = new Map<string, number>();
+  for (const prod of prodRes.data || []) {
+    if (prod.category_id) {
+      countsByCat.set(prod.category_id, (countsByCat.get(prod.category_id) || 0) + 1);
+    }
+  }
+
+  return catRes.data.map((cat: any) => ({
+    ...cat,
+    subcategories: subsByCat.get(cat.id) || [],
+    product_count: countsByCat.get(cat.id) || 0,
+  }));
 }
 
 export async function saveCategoryInSupabase(
@@ -325,47 +331,74 @@ export async function deleteCategoryInSupabase(
 // 3. PRODUCTS CRUD
 // -------------------------------------------------------------------
 
+function normalizeSupabaseImages(rawImages: any): string[] {
+  let imgs = rawImages;
+  if (typeof imgs === 'string') {
+    try {
+      imgs = JSON.parse(imgs);
+    } catch {
+      imgs = imgs.trim() ? [imgs.trim()] : [];
+    }
+  }
+  if (!Array.isArray(imgs) || imgs.length === 0) {
+    return ['https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80'];
+  }
+  return imgs;
+}
+
 export async function fetchProductsFromSupabase(envObj?: any): Promise<any[] | null> {
   const client = getSupabaseClient(envObj);
   if (!client) return null;
 
-  const { data: prods, error } = await client
-    .from('products')
-    .select('*, categories(name, slug)')
-    .order('created_at', { ascending: false });
+  const [prodRes, varRes, subRes, catRes] = await Promise.all([
+    client.from('products').select('*, categories(name, slug)').order('created_at', { ascending: false }),
+    client.from('product_variants').select('*'),
+    client.from('subcategories').select('id, name, slug'),
+    client.from('categories').select('id, name, slug'),
+  ]);
 
-  if (error || !prods) {
-    console.error('Supabase fetchProducts error:', error);
+  if (prodRes.error || !prodRes.data) {
+    console.error('Supabase fetchProducts error:', prodRes.error);
     return null;
   }
 
-  for (const p of prods) {
-    const { data: vars } = await client.from('product_variants').select('*').eq('product_id', p.id);
-    p.variants = vars || [];
-    if (p.categories) {
-      p.category_name = p.categories.name;
-      p.category_slug = p.categories.slug;
-    }
-    if (p.subcategory_id) {
-      const { data: subData } = await client.from('subcategories').select('name, slug').eq('id', p.subcategory_id).maybeSingle();
-      if (subData) {
-        p.subcategory_name = subData.name;
-        p.subcategory_slug = subData.slug;
-      }
-    }
-    if (typeof p.images === 'string') {
-      try {
-        p.images = JSON.parse(p.images);
-      } catch {
-        p.images = [p.images];
-      }
-    }
-    if (!Array.isArray(p.images) || p.images.length === 0) {
-      p.images = ['https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80'];
-    }
+  const varsByProd = new Map<string, any[]>();
+  for (const v of varRes.data || []) {
+    const list = varsByProd.get(v.product_id) || [];
+    list.push(v);
+    varsByProd.set(v.product_id, list);
   }
 
-  return prods;
+  const subById = new Map<string, { name: string; slug: string }>();
+  for (const s of subRes.data || []) {
+    subById.set(s.id, { name: s.name, slug: s.slug });
+  }
+
+  const catById = new Map<string, { name: string; slug: string }>();
+  for (const c of catRes.data || []) {
+    catById.set(c.id, { name: c.name, slug: c.slug });
+  }
+
+  return prodRes.data.map((p: any) => {
+    const catInfo = p.categories || catById.get(p.category_id);
+    const subInfo = p.subcategory_id ? subById.get(p.subcategory_id) : undefined;
+    return {
+      ...p,
+      variants: varsByProd.get(p.id) || [],
+      category_name: catInfo?.name || p.category_name || '',
+      category_slug: catInfo?.slug || p.category_slug || '',
+      subcategory_name: subInfo?.name || p.subcategory_name || '',
+      subcategory_slug: subInfo?.slug || p.subcategory_slug || '',
+      images: normalizeSupabaseImages(p.images),
+      sale_price: Number(p.sale_price ?? 0),
+      original_price: Number(p.original_price ?? p.sale_price ?? 0),
+      purchase_price: Number(p.purchase_price ?? 0),
+      available_stock: Number(p.available_stock ?? 0),
+      low_stock_threshold: Number(p.low_stock_threshold ?? 5),
+      rating: typeof p.rating === 'number' && !isNaN(p.rating) ? p.rating : 5.0,
+      reviews_count: typeof p.reviews_count === 'number' && !isNaN(p.reviews_count) ? p.reviews_count : 0,
+    };
+  });
 }
 
 export async function fetchProductBySlugOrIdFromSupabase(
@@ -373,56 +406,42 @@ export async function fetchProductBySlugOrIdFromSupabase(
   envObj?: any
 ): Promise<{ product: any; related: any[] } | null> {
   const client = getSupabaseClient(envObj);
-  if (!client) return null;
+  if (!client || !slugOrId) return null;
 
-  const { data, error } = await client
-    .from('products')
-    .select('*, categories(name, slug)')
-    .or(`slug.eq.${slugOrId},id.eq.${slugOrId}`)
-    .maybeSingle();
+  const [bySlugRes, byIdRes] = await Promise.all([
+    client.from('products').select('*, categories(name, slug)').eq('slug', slugOrId).maybeSingle(),
+    client.from('products').select('*, categories(name, slug)').eq('id', slugOrId).maybeSingle(),
+  ]);
 
-  if (error || !data) return null;
+  const data = bySlugRes.data || byIdRes.data;
+  if (!data) return null;
 
-  const { data: vars } = await client.from('product_variants').select('*').eq('product_id', data.id);
-  data.variants = vars || [];
+  const [varsRes, subRes, relRes] = await Promise.all([
+    client.from('product_variants').select('*').eq('product_id', data.id),
+    data.subcategory_id
+      ? client.from('subcategories').select('name, slug').eq('id', data.subcategory_id).maybeSingle()
+      : Promise.resolve({ data: null }),
+    client.from('products').select('*').eq('category_id', data.category_id).neq('id', data.id).limit(4),
+  ]);
+
+  data.variants = varsRes.data || [];
   if (data.categories) {
     data.category_name = data.categories.name;
     data.category_slug = data.categories.slug;
   }
-  if (typeof data.images === 'string') {
-    try {
-      data.images = JSON.parse(data.images);
-    } catch {
-      data.images = [data.images];
-    }
+  if (subRes?.data) {
+    data.subcategory_name = subRes.data.name;
+    data.subcategory_slug = subRes.data.slug;
   }
-  if (!Array.isArray(data.images) || data.images.length === 0) {
-    data.images = ['https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80'];
-  }
+  data.images = normalizeSupabaseImages(data.images);
   data.rating = typeof data.rating === 'number' && !isNaN(data.rating) ? data.rating : 5.0;
   data.reviews_count = typeof data.reviews_count === 'number' && !isNaN(data.reviews_count) ? data.reviews_count : 0;
 
-  const { data: relRaw } = await client
-    .from('products')
-    .select('*')
-    .eq('category_id', data.category_id)
-    .neq('id', data.id)
-    .limit(4);
-
-  const related = (relRaw || []).map((r: any) => {
-    if (typeof r.images === 'string') {
-      try {
-        r.images = JSON.parse(r.images);
-      } catch {
-        r.images = [r.images];
-      }
-    }
-    if (!Array.isArray(r.images) || r.images.length === 0) {
-      r.images = ['https://images.unsplash.com/photo-1523275335684-37898b6baf30?auto=format&fit=crop&w=800&q=80'];
-    }
-    r.sale_price = typeof r.sale_price === 'number' ? r.sale_price : 0;
-    return r;
-  });
+  const related = (relRes.data || []).map((r: any) => ({
+    ...r,
+    images: normalizeSupabaseImages(r.images),
+    sale_price: typeof r.sale_price === 'number' ? r.sale_price : Number(r.sale_price || 0),
+  }));
 
   return { product: data, related };
 }
@@ -772,32 +791,58 @@ export async function fetchOrdersFromSupabase(envObj?: any): Promise<any[] | nul
   const client = getSupabaseClient(envObj);
   if (!client) return null;
 
-  const { data: orders, error } = await client
-    .from('orders')
-    .select('*')
-    .order('created_at', { ascending: false });
+  const [ordersRes, itemsRes] = await Promise.all([
+    client.from('orders').select('*').order('created_at', { ascending: false }),
+    client.from('order_items').select('*'),
+  ]);
 
-  if (error || !orders) return null;
+  if (ordersRes.error || !ordersRes.data) return null;
 
-  for (const o of orders) {
-    const { data: items } = await client.from('order_items').select('*').eq('order_id', o.id);
-    o.items = items || [];
-
-    // Ensure financial fields are strictly numeric
-    let computedSubtotal = 0;
-    for (const it of o.items) {
-      it.price = Number(it.price || 0);
-      it.quantity = Math.max(1, Number(it.quantity || 1));
-      it.total = it.price * it.quantity;
-      computedSubtotal += it.total;
+  const itemsByOrderKey = new Map<string, any[]>();
+  for (const it of itemsRes.data || []) {
+    const rawKey = String(it.order_id || '').trim().toUpperCase();
+    const strippedKey = rawKey.replace(/^ATL-/i, '');
+    if (rawKey) {
+      const list = itemsByOrderKey.get(rawKey) || [];
+      list.push(it);
+      itemsByOrderKey.set(rawKey, list);
     }
-
-    o.subtotal = Number(o.subtotal) > 0 ? Number(o.subtotal) : computedSubtotal;
-    o.discount = Number(o.discount || 0);
-    o.shipping_fee = Number(o.shipping_fee !== undefined ? o.shipping_fee : 290);
-    o.total_amount = Number(o.total_amount) > 0 ? Number(o.total_amount) : Math.max(0, o.subtotal - o.discount + o.shipping_fee);
+    if (strippedKey && strippedKey !== rawKey) {
+      const list = itemsByOrderKey.get(strippedKey) || [];
+      list.push(it);
+      itemsByOrderKey.set(strippedKey, list);
+    }
   }
-  return orders;
+
+  return ordersRes.data.map((o: any) => {
+    const orderKey = String(o.id || '').trim().toUpperCase();
+    const strippedOrderKey = orderKey.replace(/^ATL-/i, '');
+    const items = (itemsByOrderKey.get(orderKey) || itemsByOrderKey.get(strippedOrderKey) || []).map((it: any) => {
+      const price = Number(it.price || 0);
+      const quantity = Math.max(1, Number(it.quantity || 1));
+      return {
+        ...it,
+        price,
+        quantity,
+        total: price * quantity,
+      };
+    });
+
+    const computedSubtotal = items.reduce((sum: number, it: any) => sum + it.total, 0);
+    const subtotal = Number(o.subtotal) > 0 ? Number(o.subtotal) : computedSubtotal;
+    const discount = Number(o.discount || 0);
+    const shipping_fee = Number(o.shipping_fee !== undefined && o.shipping_fee !== null ? o.shipping_fee : 290);
+    const total_amount = Number(o.total_amount) > 0 ? Number(o.total_amount) : Math.max(0, subtotal - discount + shipping_fee);
+
+    return {
+      ...o,
+      items,
+      subtotal,
+      discount,
+      shipping_fee,
+      total_amount,
+    };
+  });
 }
 
 export async function updateOrderStatusInSupabase(
@@ -899,13 +944,13 @@ export async function createOrderInSupabase(
       return { success: false, error: 'Each cart item must have a valid product and positive quantity.' };
     }
 
-    const { data: prod, error: prodErr } = await client
-      .from('products')
-      .select('id, name, sku, sale_price, available_stock, low_stock_threshold, images')
-      .or(`id.eq.${pid},slug.eq.${pid}`)
-      .maybeSingle();
+    const [byIdRes, bySlugRes] = await Promise.all([
+      client.from('products').select('id, name, sku, sale_price, available_stock, low_stock_threshold, images').eq('id', pid).maybeSingle(),
+      client.from('products').select('id, name, sku, sale_price, available_stock, low_stock_threshold, images').eq('slug', pid).maybeSingle(),
+    ]);
+    const prod = byIdRes.data || bySlugRes.data;
 
-    if (prodErr || !prod) {
+    if (!prod) {
       return { success: false, error: `Product "${pid}" was not found or is no longer available.` };
     }
 
@@ -1252,28 +1297,27 @@ export async function fetchProductsByIdsFromSupabase(productIds: string[], envOb
   if (!client) return null;
   if (!Array.isArray(productIds) || productIds.length === 0) return [];
 
-  const { data, error } = await client
-    .from('products')
-    .select('*, categories(name, slug)')
-    .in('id', productIds);
+  const [prodRes, varRes] = await Promise.all([
+    client.from('products').select('*, categories(name, slug)').in('id', productIds),
+    client.from('product_variants').select('*').in('product_id', productIds),
+  ]);
 
-  if (error || !data) return [];
-  for (const p of data) {
-    const { data: vars } = await client.from('product_variants').select('*').eq('product_id', p.id);
-    p.variants = vars || [];
-    if (p.categories) {
-      p.category_name = p.categories.name;
-      p.category_slug = p.categories.slug;
-    }
-    if (typeof p.images === 'string') {
-      try {
-        p.images = JSON.parse(p.images);
-      } catch {
-        p.images = [p.images];
-      }
-    }
+  if (prodRes.error || !prodRes.data) return [];
+
+  const varsByProd = new Map<string, any[]>();
+  for (const v of varRes.data || []) {
+    const list = varsByProd.get(v.product_id) || [];
+    list.push(v);
+    varsByProd.set(v.product_id, list);
   }
-  return data;
+
+  return prodRes.data.map((p: any) => ({
+    ...p,
+    variants: varsByProd.get(p.id) || [],
+    category_name: p.categories?.name || p.category_name || '',
+    category_slug: p.categories?.slug || p.category_slug || '',
+    images: normalizeSupabaseImages(p.images),
+  }));
 }
 
 export async function createReminderInSupabase(

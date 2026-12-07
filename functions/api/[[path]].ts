@@ -157,11 +157,11 @@ const DEFAULT_SETTINGS: Record<string, any> = {
 };
 
 const DEFAULT_CATEGORIES = [
-  { id: 'cat_men', name: 'Men', slug: 'men', icon: 'Shirt', image: 'https://images.unsplash.com/photo-1617137984095-74e4e5e3613f?auto=format&fit=crop&w=600&q=80', description: 'Men’s formal, casual, festive apparel, grooming, and luxury leather accessories.', display_order: 1 },
-  { id: 'cat_women', name: 'Women', slug: 'women', icon: 'Sparkles', image: 'https://images.unsplash.com/photo-1567401893414-76b7b1e5a7a5?auto=format&fit=crop&w=600&q=80', description: 'Designer lawn, luxury pret, footwear, handbags, and fine Pakistani jewellery.', display_order: 2 },
-  { id: 'cat_kids', name: 'Kids', slug: 'kids', icon: 'Baby', image: 'https://images.unsplash.com/photo-1514090458221-65bb69cf63e6?auto=format&fit=crop&w=600&q=80', description: 'Comfortable festive and everyday wear for boys, girls, babies, and educational toys.', display_order: 3 },
-  { id: 'cat_cosmetics', name: 'Cosmetics & Perfume', slug: 'cosmetics-perfume', icon: 'Flame', image: 'https://images.unsplash.com/photo-1522335789203-aabd1fc54bc9?auto=format&fit=crop&w=600&q=80', description: 'Premium skincare, authentic oud, Arabian fragrances, and organic beauty kits.', display_order: 4 },
-  { id: 'cat_electronics', name: 'Electronics', slug: 'electronics', icon: 'Headphones', image: 'https://images.unsplash.com/photo-1546868871-7041f2a55e12?auto=format&fit=crop&w=600&q=80', description: 'ANC earbuds, smartwatches, fast charging adapters, and premium mobile accessories.', display_order: 5 },
+  { id: 'cat_men', name: 'Men', slug: 'men', icon: 'Shirt', image: 'https://images.unsplash.com/photo-1617137984095-74e4e5e3613f?auto=format&fit=crop&w=600&q=80', description: 'Men’s formal, casual, festive apparel, grooming, and luxury leather accessories.', display_order: 1, subcategories: [], product_count: 0 },
+  { id: 'cat_women', name: 'Women', slug: 'women', icon: 'Sparkles', image: 'https://images.unsplash.com/photo-1567401893414-76b7b1e5a7a5?auto=format&fit=crop&w=600&q=80', description: 'Designer lawn, luxury pret, footwear, handbags, and fine Pakistani jewellery.', display_order: 2, subcategories: [], product_count: 0 },
+  { id: 'cat_kids', name: 'Kids', slug: 'kids', icon: 'Baby', image: 'https://images.unsplash.com/photo-1514090458221-65bb69cf63e6?auto=format&fit=crop&w=600&q=80', description: 'Comfortable festive and everyday wear for boys, girls, babies, and educational toys.', display_order: 3, subcategories: [], product_count: 0 },
+  { id: 'cat_cosmetics', name: 'Cosmetics & Perfume', slug: 'cosmetics-perfume', icon: 'Flame', image: 'https://images.unsplash.com/photo-1522335789203-aabd1fc54bc9?auto=format&fit=crop&w=600&q=80', description: 'Premium skincare, authentic oud, Arabian fragrances, and organic beauty kits.', display_order: 4, subcategories: [], product_count: 0 },
+  { id: 'cat_electronics', name: 'Electronics', slug: 'electronics', icon: 'Headphones', image: 'https://images.unsplash.com/photo-1546868871-7041f2a55e12?auto=format&fit=crop&w=600&q=80', description: 'ANC earbuds, smartwatches, fast charging adapters, and premium mobile accessories.', display_order: 5, subcategories: [], product_count: 0 },
 ];
 
 const DEFAULT_HOMEPAGE_SECTIONS = [
@@ -340,16 +340,16 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       new_launches: DEFAULT_PRODUCTS.filter((p: any) => p.new_launch === 1),
       launch_soon: [],
       catalog_sample: DEFAULT_PRODUCTS.slice(0, 12),
-    }, 200, publicCacheHeaders);
+    }, 200, publicCacheHeaders, request);
   }
 
   // 3. /api/categories
   if (endpoint === 'categories' && request.method === 'GET') {
     if (isSupabaseConfigured(env)) {
       const cats = await fetchCategoriesFromSupabase(env);
-      if (cats && cats.length > 0) return jsonResponse(cats, 200, publicCacheHeaders);
+      if (cats && cats.length > 0) return jsonResponse(cats, 200, publicCacheHeaders, request);
     }
-    return jsonResponse(DEFAULT_CATEGORIES, 200, publicCacheHeaders);
+    return jsonResponse(DEFAULT_CATEGORIES, 200, publicCacheHeaders, request);
   }
 
   // 4. /api/products
@@ -649,83 +649,6 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       return jsonResponse({ ...syncState, unreadCount }, 200, noStoreHeaders, request);
     }
 
-    if (endpoint === 'admin/bootstrap' && request.method === 'GET') {
-      const configured = isSupabaseConfigured(env);
-      const [
-        dbStatus,
-        ordersRes,
-        productsRes,
-        categoriesRes,
-        bannersRes,
-        sectionsRes,
-        launchSoonRes,
-        couponsRes,
-        settingsRes,
-        staffRes,
-        notifsRes,
-        syncState,
-      ] = await Promise.all([
-        getSupabaseDiagnostics(env),
-        configured ? fetchOrdersFromSupabase(env) : Promise.resolve([]),
-        configured ? fetchProductsFromSupabase(env) : Promise.resolve(DEFAULT_PRODUCTS),
-        configured ? fetchCategoriesFromSupabase(env) : Promise.resolve(DEFAULT_CATEGORIES),
-        configured ? fetchBannersFromSupabase(env) : Promise.resolve(DEFAULT_BANNERS),
-        configured ? fetchSectionsFromSupabase(env) : Promise.resolve(DEFAULT_HOMEPAGE_SECTIONS),
-        configured ? fetchLaunchSoonFromSupabase(env) : Promise.resolve([]),
-        configured ? fetchCouponsFromSupabase(env) : Promise.resolve([]),
-        configured ? fetchSettingsFromSupabase(env) : Promise.resolve(DEFAULT_SETTINGS),
-        configured ? fetchStaffFromSupabase(env) : Promise.resolve(DEFAULT_STAFF),
-        configured ? fetchNotificationsFromSupabase(env) : Promise.resolve([]),
-        getEdgeSyncState(env),
-      ]);
-
-      const ordersList = ordersRes || [];
-      const productsList = productsRes || DEFAULT_PRODUCTS;
-      const todayDateStr = new Date().toISOString().slice(0, 10);
-      let totalSales = 0;
-      let todaySales = 0;
-      for (const o of ordersList) {
-        if (o.order_status !== 'Cancelled') {
-          const amt = Number(o.total_amount || 0);
-          totalSales += amt;
-          const orderDate = (o.created_at || '').slice(0, 10);
-          if (orderDate === todayDateStr || !o.created_at) todaySales += amt;
-        }
-      }
-      const metrics = {
-        totalOrders: ordersList.length,
-        todayOrders: ordersList.filter((o: any) => (o.created_at || '').slice(0, 10) === todayDateStr).length,
-        pendingOrders: ordersList.filter((o: any) => o.order_status === 'Pending').length,
-        processingOrders: ordersList.filter((o: any) => o.order_status === 'Processing' || o.order_status === 'Confirmed').length,
-        shippedOrders: ordersList.filter((o: any) => o.order_status === 'Shipped' || o.order_status === 'Ready to Ship').length,
-        deliveredOrders: ordersList.filter((o: any) => o.order_status === 'Delivered').length,
-        cancelledOrders: ordersList.filter((o: any) => o.order_status === 'Cancelled').length,
-        totalSales,
-        todaySales,
-        lowStockProducts: productsList.filter((p: any) => (p.available_stock || 0) <= (p.low_stock_threshold || 5)),
-        recentOrders: ordersList.slice(0, 8),
-      };
-      const notifications = notifsRes || [];
-      const unreadCount = notifications.filter((n: any) => !n.is_read).length;
-
-      return jsonResponse({
-        metrics,
-        orders: ordersList,
-        products: productsList,
-        categories: categoriesRes || DEFAULT_CATEGORIES,
-        banners: bannersRes || DEFAULT_BANNERS,
-        sections: (sectionsRes && sectionsRes.length > 0) ? sectionsRes : DEFAULT_HOMEPAGE_SECTIONS,
-        launchSoon: launchSoonRes || [],
-        coupons: couponsRes || [],
-        settings: stripInternalSettings(settingsRes || DEFAULT_SETTINGS),
-        staff: (staffRes && staffRes.length > 0) ? staffRes : DEFAULT_STAFF,
-        notifications,
-        unreadCount,
-        dbStatus,
-        syncState,
-      }, 200, noStoreHeaders, request);
-    }
-
     // Diagnostic Status Endpoint
     if (endpoint === 'admin/db-status' && request.method === 'GET') {
       const diag = await getSupabaseDiagnostics(env);
@@ -738,10 +661,10 @@ export const onRequest = async (context: { request: Request; params: { path?: st
         const notifs = await fetchNotificationsFromSupabase(env);
         if (notifs) {
           const unreadCount = notifs.filter((n: any) => !n.is_read).length;
-          return jsonResponse({ notifications: notifs, unreadCount });
+          return jsonResponse({ notifications: notifs, unreadCount }, 200, noStoreHeaders, request);
         }
       }
-      return jsonResponse({ notifications: [], unreadCount: 0 });
+      return jsonResponse({ notifications: [], unreadCount: 0 }, 200, noStoreHeaders, request);
     }
 
     if (endpoint === 'admin/notifications/read-all' && request.method === 'PUT') {
@@ -806,8 +729,12 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       let productsList: any[] = [];
 
       if (isSupabaseConfigured(env)) {
-        ordersList = (await fetchOrdersFromSupabase(env)) || [];
-        productsList = (await fetchProductsFromSupabase(env)) || [];
+        const [sbOrders, sbProds] = await Promise.all([
+          fetchOrdersFromSupabase(env),
+          fetchProductsFromSupabase(env),
+        ]);
+        ordersList = sbOrders || [];
+        productsList = sbProds || [];
       } else {
         productsList = DEFAULT_PRODUCTS;
       }
@@ -840,7 +767,7 @@ export const onRequest = async (context: { request: Request; params: { path?: st
         todaySales,
         lowStockProducts: productsList.filter((p: any) => (p.available_stock || 0) <= (p.low_stock_threshold || 5)),
         recentOrders: ordersList.slice(0, 8),
-      });
+      }, 200, noStoreHeaders, request);
     }
 
     // B. Products
@@ -848,9 +775,9 @@ export const onRequest = async (context: { request: Request; params: { path?: st
       if (request.method === 'GET') {
         if (isSupabaseConfigured(env)) {
           const prods = await fetchProductsFromSupabase(env);
-          if (prods) return jsonResponse(prods);
+          if (prods) return jsonResponse(prods, 200, noStoreHeaders, request);
         }
-        return jsonResponse(DEFAULT_PRODUCTS);
+        return jsonResponse(DEFAULT_PRODUCTS, 200, noStoreHeaders, request);
       }
       if (request.method === 'POST') {
         if (!isSupabaseConfigured(env)) {

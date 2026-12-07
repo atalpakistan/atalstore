@@ -102,11 +102,19 @@ const BOOLEAN_KEYS = new Set([
   'easypaisa_sandbox'
 ]);
 
+function stripInternalSettings(input: Record<string, any>): Record<string, any> {
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(input || {})) {
+    if (!k.startsWith('_')) clean[k] = v;
+  }
+  return clean;
+}
+
 function sanitizeAndValidateSettings(input: Record<string, any>): Partial<StoreSettings> & Record<string, any> {
   const sanitized: Record<string, any> = {};
 
   for (const [key, value] of Object.entries(input)) {
-    if (typeof key !== 'string' || key.trim().length === 0) continue;
+    if (typeof key !== 'string' || key.trim().length === 0 || key.trim().startsWith('_')) continue;
 
     if (BOOLEAN_KEYS.has(key)) {
       if (typeof value === 'boolean') {
@@ -141,10 +149,10 @@ export const onRequestGet = async (context: { request: Request; env?: any }) => 
   }
   if (isSupabaseConfigured(env)) {
     const sbSettings = await fetchSettingsFromSupabase(env);
-    if (sbSettings) return jsonResponse(sbSettings, 200, request);
+    if (sbSettings) return jsonResponse(stripInternalSettings(sbSettings), 200, request);
   }
   const settings = getStoredSettings();
-  return jsonResponse(settings, 200, request);
+  return jsonResponse(stripInternalSettings(settings), 200, request);
 };
 
 export const onRequestPut = async (context: { request: Request; env?: any }) => {

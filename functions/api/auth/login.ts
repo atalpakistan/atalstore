@@ -1,5 +1,5 @@
 // Cloudflare Pages Function for /api/auth/login
-import { getSupabaseClient, isSupabaseConfigured } from '../../../src/server/supabaseStore.js';
+import { getSupabaseClient, isSupabaseConfigured, upsertStaffAccountInSupabase } from '../../../src/server/supabaseStore.js';
 import { signAuthTokenAsync } from '../../../src/server/authToken.js';
 
 function getCorsHeaders(request?: Request): Record<string, string> {
@@ -173,17 +173,15 @@ export const onRequestPost = async (context: { request: Request; env?: any }) =>
         role: 'admin',
       };
       if (isSupabaseConfigured(env)) {
-        const client = getSupabaseClient(env);
-        if (client) {
-          await client.from('customers').upsert({
-            id: user.id,
-            email: user.email,
-            password_hash: passHash,
-            full_name: user.full_name,
-            phone: user.phone,
-            role: user.role,
-          }, { onConflict: 'email' });
-        }
+        await upsertStaffAccountInSupabase({
+          id: user.id,
+          email: user.email,
+          password_hash: passHash,
+          full_name: user.full_name,
+          phone: user.phone,
+          role: user.role,
+          legacyEmails: ['uatal.pk@gmail.com'],
+        }, env).catch(() => {});
       }
       const token = await signAuthTokenAsync(user.id, user.role, env);
       return jsonResponse({ user, token }, 200, request);
@@ -203,17 +201,15 @@ export const onRequestPost = async (context: { request: Request; env?: any }) =>
         role: 'staff',
       };
       if (isSupabaseConfigured(env)) {
-        const client = getSupabaseClient(env);
-        if (client) {
-          await client.from('customers').upsert({
-            id: user.id,
-            email: user.email,
-            password_hash: passHash,
-            full_name: user.full_name,
-            phone: user.phone,
-            role: user.role,
-          }, { onConflict: 'email' });
-        }
+        await upsertStaffAccountInSupabase({
+          id: user.id,
+          email: user.email,
+          password_hash: passHash,
+          full_name: user.full_name,
+          phone: user.phone,
+          role: user.role,
+          legacyEmails: ['ali@atal.com'],
+        }, env).catch(() => {});
       }
       const token = await signAuthTokenAsync(user.id, user.role, env);
       return jsonResponse({ user, token }, 200, request);

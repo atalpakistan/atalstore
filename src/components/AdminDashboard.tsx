@@ -124,22 +124,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Overview metrics state
   const [metrics, setMetrics] = useState<any>(null);
   const [loadingMetrics, setLoadingMetrics] = useState(false);
-  const [loadingBootstrap, setLoadingBootstrap] = useState(true);
   const [showImageGuideModal, setShowImageGuideModal] = useState(false);
 
   // Products state
   const [products, setProducts] = useState<Product[]>([]);
+  const [loadingProducts, setLoadingProducts] = useState(false);
   const [productSearch, setProductSearch] = useState('');
   const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(null);
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
 
   // Categories state
   const [categories, setCategories] = useState<Category[]>([]);
+  const [loadingCategories, setLoadingCategories] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
 
   // Orders state
   const [orders, setOrders] = useState<Order[]>([]);
+  const [loadingOrders, setLoadingOrders] = useState(false);
   const [orderSearch, setOrderSearch] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [orderStatusDraft, setOrderStatusDraft] = useState<string>('Pending');
@@ -393,20 +395,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // 2. Fetch Products
   const fetchProducts = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/products', { headers: authHeaders, cache: 'no-store' });
-    if (ok && Array.isArray(data)) setProducts(data);
+    setLoadingProducts(true);
+    try {
+      const { ok, data } = await safeFetchJson('/api/admin/products', { headers: authHeaders, cache: 'no-store' });
+      if (ok && Array.isArray(data)) setProducts(data);
+    } finally {
+      setLoadingProducts(false);
+    }
   };
 
   // 3. Fetch Categories
   const fetchCategories = async () => {
-    const { ok, data } = await safeFetchJson('/api/categories?fresh=1', { cache: 'no-store' });
-    if (ok && Array.isArray(data)) setCategories(data);
+    setLoadingCategories(true);
+    try {
+      const { ok, data } = await safeFetchJson('/api/admin/categories', { headers: authHeaders, cache: 'no-store' });
+      if (ok && Array.isArray(data)) setCategories(data);
+    } finally {
+      setLoadingCategories(false);
+    }
   };
 
   // 4. Fetch Orders
   const fetchOrders = async () => {
-    const { ok, data } = await safeFetchJson('/api/admin/orders', { headers: authHeaders, cache: 'no-store' });
-    if (ok && Array.isArray(data)) setOrders(data);
+    setLoadingOrders(true);
+    try {
+      const { ok, data } = await safeFetchJson('/api/admin/orders', { headers: authHeaders, cache: 'no-store' });
+      if (ok && Array.isArray(data)) setOrders(data);
+    } finally {
+      setLoadingOrders(false);
+    }
   };
 
   // 5. Fetch Banners
@@ -638,70 +655,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [adminToken, unreadCount, refreshChangedDomains]);
 
-  // Single-request fast Admin Bootstrap on initial mount / login
+  // Direct parallel loading of admin portal sections on mount / login
   useEffect(() => {
     if (!adminToken) return;
     let active = true;
 
-    async function loadBootstrap() {
-      setLoadingBootstrap(true);
-      setLoadingMetrics(true);
-      try {
-        const { ok, data } = await safeFetchJson<any>('/api/admin/bootstrap', {
-          headers: authHeaders,
-          cache: 'no-store',
-        });
-        if (!active) return;
+    async function loadAdminPortalData() {
+      const syncPromise = safeFetchJson<{
+        version: number;
+        domains: Record<string, number>;
+      }>('/api/admin/sync-state', {
+        headers: authHeaders,
+        cache: 'no-store',
+      }).then(({ ok, data }) => {
+        if (active && ok && data) {
+          syncVersionRef.current = Number(data.version) || 1;
+          domainVersionsRef.current = { ...(data.domains || {}) };
+        }
+      });
 
-        if (ok && data && data.metrics) {
-          setMetrics(data.metrics);
-          if (Array.isArray(data.orders)) setOrders(data.orders);
-          if (Array.isArray(data.products)) setProducts(data.products);
-          if (Array.isArray(data.categories)) setCategories(data.categories);
-          if (Array.isArray(data.banners)) setBanners(data.banners);
-          if (Array.isArray(data.sections)) setSections(data.sections);
-          if (Array.isArray(data.launchSoon)) setLaunchSoon(data.launchSoon);
-          if (Array.isArray(data.coupons)) setCoupons(data.coupons);
-          if (data.settings) setSettings(data.settings);
-          if (Array.isArray(data.staff)) {
-            setStaffList(data.staff);
-            if (data.staff.length > 0) {
-              setSelectedStaffUser((prev) => prev || data.staff[0].id);
-            }
-          }
-          if (Array.isArray(data.notifications)) setNotifications(data.notifications);
-          if (typeof data.unreadCount === 'number') setUnreadCount(data.unreadCount);
-          if (data.dbStatus) setDbStatus(data.dbStatus);
-          if (data.syncState) {
-            syncVersionRef.current = Number(data.syncState.version) || 1;
-            domainVersionsRef.current = { ...(data.syncState.domains || {}) };
-          }
-        } else {
-          // Graceful fallback if bootstrap unavailable
-          await Promise.all([
-            fetchDbStatus(),
-            fetchMetrics(),
-            fetchProducts(),
-            fetchCategories(),
-            fetchOrders(),
-            fetchBanners(),
-            fetchSections(),
-            fetchLaunchSoon(),
-            fetchCoupons(),
-            fetchSettings(),
-            fetchStaff(),
-            fetchNotifications(),
-          ]);
-        }
-      } finally {
-        if (active) {
-          setLoadingMetrics(false);
-          setLoadingBootstrap(false);
-        }
-      }
+      await Promise.all([
+        syncPromise,
+        fetchDbStatus(),
+        fetchMetrics(),
+        fetchProducts(),
+        fetchCategories(),
+        fetchOrders(),
+        fetchBanners(),
+        fetchSections(),
+        fetchLaunchSoon(),
+        fetchCoupons(),
+        fetchSettings(),
+        fetchStaff(),
+        fetchNotifications(),
+      ]);
     }
 
-    loadBootstrap();
+    void loadAdminPortalData();
     return () => {
       active = false;
     };
@@ -1833,13 +1823,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Main Content Area */}
         <main className="flex-1 p-4 sm:p-8 overflow-x-hidden">
-          {loadingBootstrap && !metrics ? (
-            <div className="min-h-[50vh] flex flex-col items-center justify-center text-slate-400">
-              <RefreshCw className="w-8 h-8 animate-spin text-[#093824] mb-3" />
-              <p className="text-xs font-semibold text-slate-600">Loading Admin Portal...</p>
-            </div>
-          ) : (
-            <>
           
           {/* TAB 1: OVERVIEW METRICS */}
           {activeTab === 'overview' && (
@@ -1971,20 +1954,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-slate-700">
-                      {metrics?.recentOrders?.map((o: any) => (
-                        <tr key={o.id || Math.random()} className="hover:bg-slate-50/80 transition">
-                          <td className="py-3 px-4 font-mono font-bold text-[#093824]">{o.id || 'N/A'}</td>
-                          <td className="py-3 px-4 font-medium text-slate-900">{o.customer_name || 'Customer'}</td>
-                          <td className="py-3 px-4">{o.city || 'Pakistan'}</td>
-                          <td className="py-3 px-4 uppercase">{o.payment_method || 'COD'}</td>
-                          <td className="py-3 px-4 font-bold tabular-nums">Rs. {formatPrice(extractOrderTotal(o))}</td>
-                          <td className="py-3 px-4">
-                            <span className="px-2 py-0.5 rounded font-semibold text-[10px] bg-emerald-100 text-emerald-800">
-                              {o.order_status || 'Pending'}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
+                      {(() => {
+                        const recentOrdersList =
+                          Array.isArray(metrics?.recentOrders) && metrics.recentOrders.length > 0
+                            ? metrics.recentOrders
+                            : orders.slice(0, 8);
+                        if (recentOrdersList.length === 0) {
+                          return (
+                            <tr>
+                              <td colSpan={6} className="py-8 text-center text-slate-400">
+                                {loadingMetrics || loadingOrders ? 'Loading recent orders...' : 'No orders found yet.'}
+                              </td>
+                            </tr>
+                          );
+                        }
+                        return recentOrdersList.map((o: any) => (
+                          <tr key={o.id || Math.random()} className="hover:bg-slate-50/80 transition">
+                            <td className="py-3 px-4 font-mono font-bold text-[#093824]">{o.id || 'N/A'}</td>
+                            <td className="py-3 px-4 font-medium text-slate-900">{o.customer_name || 'Customer'}</td>
+                            <td className="py-3 px-4">{o.city || 'Pakistan'}</td>
+                            <td className="py-3 px-4 uppercase">{o.payment_method || 'COD'}</td>
+                            <td className="py-3 px-4 font-bold tabular-nums">Rs. {formatPrice(extractOrderTotal(o))}</td>
+                            <td className="py-3 px-4">
+                              <span className="px-2 py-0.5 rounded font-semibold text-[10px] bg-emerald-100 text-emerald-800">
+                                {o.order_status || 'Pending'}
+                              </span>
+                            </td>
+                          </tr>
+                        ));
+                      })()}
                     </tbody>
                   </table>
                 </div>
@@ -2062,27 +2060,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-slate-700">
-                      {filteredProducts.map((p) => (
-                        <tr key={p.id} className="hover:bg-slate-50/80 transition">
-                          <td className="py-3 px-4">
-                            <div className="flex items-center gap-3">
-                              <div className="relative shrink-0">
-                                <img
-                                  src={p.images?.[0] || '/icon.svg'}
-                                  alt={p.name}
-                                  className="w-11 h-11 rounded-lg object-cover bg-slate-100 border border-slate-200"
-                                />
-                                <span className="absolute -bottom-1 -right-1 px-1 py-0.2 bg-slate-900/90 text-amber-300 font-mono font-bold text-[8px] rounded uppercase border border-amber-300/30 leading-none shadow-xs">
-                                  {getImageFormat(p.images?.[0])}
-                                </span>
-                              </div>
-                              <div>
-                                <p className="font-semibold text-slate-900 line-clamp-1">{p.name}</p>
-                                <p className="text-[11px] text-slate-400 font-mono">SKU: {p.sku} | /{p.slug}</p>
-                              </div>
-                            </div>
+                      {loadingProducts && products.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-10 text-center text-slate-400">
+                            Loading products...
                           </td>
-                          <td className="py-3 px-4 font-medium text-slate-800">{p.category_name}</td>
+                        </tr>
+                      ) : filteredProducts.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-10 text-center text-slate-400">
+                            No products found matching your search.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredProducts.map((p) => (
+                          <tr key={p.id} className="hover:bg-slate-50/80 transition">
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-3">
+                                <div className="relative shrink-0">
+                                  <img
+                                    src={p.images?.[0] || '/icon.svg'}
+                                    alt={p.name}
+                                    className="w-11 h-11 rounded-lg object-cover bg-slate-100 border border-slate-200"
+                                  />
+                                  <span className="absolute -bottom-1 -right-1 px-1 py-0.2 bg-slate-900/90 text-amber-300 font-mono font-bold text-[8px] rounded uppercase border border-amber-300/30 leading-none shadow-xs">
+                                    {getImageFormat(p.images?.[0])}
+                                  </span>
+                                </div>
+                                <div>
+                                  <p className="font-semibold text-slate-900 line-clamp-1">{p.name}</p>
+                                  <p className="text-[11px] text-slate-400 font-mono">SKU: {p.sku} | /{p.slug}</p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 font-medium text-slate-800">
+                              {p.category_name || categories.find((c) => c.id === p.category_id)?.name || 'Uncategorized'}
+                            </td>
                           <td className="py-3 px-4 font-bold text-[#093824] tabular-nums">
                             Rs. {formatPrice(p.sale_price)}
                           </td>
@@ -2144,7 +2157,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           </td>
                         </tr>
-                      ))}
+                      ))
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -2609,12 +2623,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {categories.map((cat) => (
+                {loadingCategories && categories.length === 0 ? (
+                  <div className="col-span-full bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400 text-xs">
+                    Loading categories...
+                  </div>
+                ) : categories.length === 0 ? (
+                  <div className="col-span-full bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-400 text-xs">
+                    No categories found. Click "Add Category" to create one.
+                  </div>
+                ) : (
+                  categories.map((cat) => (
                   <div key={cat.id} className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3 flex flex-col justify-between">
                     <div>
                       <div className="flex items-center gap-3">
                         <div className="relative shrink-0">
-                          <img src={cat.image} alt={cat.name} className="w-12 h-12 rounded-full object-cover border-2 border-emerald-900" />
+                          <img src={cat.image || '/icon.svg'} alt={cat.name} className="w-12 h-12 rounded-full object-cover border-2 border-emerald-900" />
                           <span className="absolute -bottom-1 -right-1 px-1 py-0.2 bg-slate-900 text-amber-300 font-mono font-bold text-[8px] rounded uppercase border border-amber-300/30 leading-none shadow-xs">
                             {getImageFormat(cat.image)}
                           </span>
@@ -2687,7 +2710,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-                      <span className="text-[10px] text-slate-400 font-mono">{cat.product_count || 0} products</span>
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {cat.product_count ?? products.filter((p) => p.category_id === cat.id).length} products
+                      </span>
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => {
@@ -2709,7 +2734,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                     </div>
                   </div>
-                ))}
+                ))
+                )}
               </div>
 
               {/* Category Edit/Create Modal */}
@@ -2954,7 +2980,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-slate-700">
-                      {filteredOrders.length === 0 ? (
+                      {loadingOrders && orders.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-10 text-center text-slate-400">
+                            Loading orders...
+                          </td>
+                        </tr>
+                      ) : filteredOrders.length === 0 ? (
                         <tr>
                           <td colSpan={7} className="py-10 text-center text-slate-400">
                             No orders found matching your search.
@@ -4571,8 +4603,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
             </div>
-          )}
-            </>
           )}
 
         </main>

@@ -1,4 +1,5 @@
 // Pure Web Crypto HMAC-SHA256 Session Token Utility (Node 20+ & Cloudflare Workers Compatible)
+import { getSupabaseClient, isSupabaseConfigured } from './supabaseStore.js';
 
 export const TOKEN_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -19,19 +20,87 @@ function readEnvSecret(envObj?: any): string | undefined {
   return undefined;
 }
 
+function generateRandomHexSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export function setPersistedAuthSecret(secret: string) {
+  if (typeof secret === 'string' && secret.trim().length >= 32) {
+    (globalThis as any).__ATAL_PERSISTED_AUTH_SECRET__ = secret.trim();
+  }
+}
+
 export function getRuntimeAuthSecret(envObj?: any): string {
   const configured = readEnvSecret(envObj);
   if (configured) return configured;
 
   const g = globalThis as any;
+  if (g.__ATAL_SUPABASE_AUTH_SECRET__) return g.__ATAL_SUPABASE_AUTH_SECRET__;
+  if (g.__ATAL_PERSISTED_AUTH_SECRET__) return g.__ATAL_PERSISTED_AUTH_SECRET__;
+
   if (!g.__ATAL_RUNTIME_AUTH_SECRET__) {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    g.__ATAL_RUNTIME_AUTH_SECRET__ = Array.from(bytes)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
+    g.__ATAL_RUNTIME_AUTH_SECRET__ = generateRandomHexSecret();
   }
   return g.__ATAL_RUNTIME_AUTH_SECRET__;
+}
+
+export async function resolveRuntimeAuthSecret(envObj?: any): Promise<string> {
+  const configured = readEnvSecret(envObj);
+  if (configured) return configured;
+
+  const g = globalThis as any;
+  if (g.__ATAL_SUPABASE_AUTH_SECRET__) return g.__ATAL_SUPABASE_AUTH_SECRET__;
+
+  if (isSupabaseConfigured(envObj)) {
+    const client = getSupabaseClient(envObj);
+    if (client) {
+      try {
+        const { data } = await client
+          .from('settings')
+          .select('value')
+          .eq('key', '_auth_secret')
+          .maybeSingle();
+
+        if (data?.value && String(data.value).trim().length >= 32) {
+          const val = String(data.value).trim();
+          g.__ATAL_SUPABASE_AUTH_SECRET__ = val;
+          g.__ATAL_PERSISTED_AUTH_SECRET__ = val;
+          return val;
+        }
+
+        const candidate = g.__ATAL_PERSISTED_AUTH_SECRET__ || generateRandomHexSecret();
+        await client
+          .from('settings')
+          .upsert(
+            { key: '_auth_secret', value: candidate, updated_at: new Date().toISOString() },
+            { onConflict: 'key', ignoreDuplicates: true }
+          );
+
+        const { data: recheck } = await client
+          .from('settings')
+          .select('value')
+          .eq('key', '_auth_secret')
+          .maybeSingle();
+
+        const resolved =
+          recheck?.value && String(recheck.value).trim().length >= 32
+            ? String(recheck.value).trim()
+            : candidate;
+
+        g.__ATAL_SUPABASE_AUTH_SECRET__ = resolved;
+        g.__ATAL_PERSISTED_AUTH_SECRET__ = resolved;
+        return resolved;
+      } catch {
+        // Fallback to local secret if Supabase settings table is unreachable
+      }
+    }
+  }
+
+  return getRuntimeAuthSecret(envObj);
 }
 
 export function extractBearerToken(authHeader?: string | null): string | null {
@@ -73,7 +142,8 @@ export async function signAuthTokenAsync(
   const cleanRole = String(role || 'customer').replace(/:/g, '_');
   const issuedAt = Date.now();
   const payload = `${cleanUserId}:${cleanRole}:${issuedAt}`;
-  const sigHex = await computeHmacHex(payload, getRuntimeAuthSecret(envObj));
+  const secret = await resolveRuntimeAuthSecret(envObj);
+  const sigHex = await computeHmacHex(payload, secret);
   return btoa(`${payload}:${sigHex}`);
 }
 
@@ -98,7 +168,8 @@ export async function verifyAuthTokenAsync(
       return null;
     }
 
-    const expectedHex = await computeHmacHex(`${userId}:${role}:${tsStr}`, getRuntimeAuthSecret(envObj));
+    const secret = await resolveRuntimeAuthSecret(envObj);
+    const expectedHex = await computeHmacHex(`${userId}:${role}:${tsStr}`, secret);
     if (!constantTimeEqualHex(sigHex.toLowerCase(), expectedHex.toLowerCase())) {
       return null;
     }

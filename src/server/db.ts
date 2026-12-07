@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { setPersistedAuthSecret } from './authToken.js';
 
 // Ensure data directory exists
 const dataDir = path.resolve(process.cwd(), 'data');
@@ -427,6 +428,15 @@ function migrateStaffAccounts() {
     db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('_sync_state', ?)").run(
       JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), domains: {} })
     );
+
+    // Ensure persistent random token signing secret across server restarts
+    const secretRow = db.prepare("SELECT value FROM settings WHERE key = '_auth_secret'").get() as { value: string } | undefined;
+    let authSecret = secretRow?.value && secretRow.value.trim().length >= 32 ? secretRow.value.trim() : '';
+    if (!authSecret) {
+      authSecret = crypto.randomBytes(32).toString('hex');
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('_auth_secret', ?)").run(authSecret);
+    }
+    setPersistedAuthSecret(authSecret);
   } catch (err) {
     console.error('Staff account migration warning:', err);
   }
